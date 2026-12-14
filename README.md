@@ -71,7 +71,7 @@ Settings → About before you follow any guide:
 
 ## The dashboard
 
-[`dashboard/`](dashboard) is the family dashboard we run on the BIUFRAME (it uses mock data): a Vite
+[`dashboard/`](dashboard) is the family dashboard we run on the BIUFRAME (it ships with mock data and can read live Home Assistant data): a Vite
 web app deployed to Cloudflare Workers. `dashboard/kiosk/` is a small full-screen WebView Android app,
 built without Gradle, that shows it. Hold two fingers still for 1.5 s to open a menu for the
 launcher, Android settings, and reloading. On frames without system navigation, optional floating

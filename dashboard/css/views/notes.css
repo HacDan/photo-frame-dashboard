@@ -1,0 +1,136 @@
+/* Notes — a view-only sticky board and a full-screen drawing view */
+.notes { height: 100%; display: flex; flex-direction: column; }
+.n-top { flex: none; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 12px; }
+.n-title h1 { font-size: 58px; line-height: .9; margin-top: 4px; }
+.n-hint { font-size: 15px; font-weight: 600; color: var(--mute); }
+
+/* editor toolbar */
+.n-bar {
+  flex: none; display: flex; align-items: center; gap: 10px;
+  min-height: 72px; padding: 10px; margin-bottom: 16px;
+  background: var(--card); border-radius: 16px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.n-back {
+  height: 48px; padding: 0 12px; flex: none;
+  display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 12px; background: var(--paper-2);
+  font-size: 13px; font-weight: 800; font-stretch: 75%; letter-spacing: .05em; text-transform: uppercase;
+  white-space: nowrap;
+}
+.n-back:active { background: var(--line); }
+.n-tools { display: flex; gap: 2px; padding: 3px; border-radius: 12px; background: var(--paper-2); }
+.n-tool {
+  height: 48px; padding: 0 14px;
+  display: inline-flex; align-items: center; gap: 7px;
+  border-radius: 9px;
+  font-size: 13px; font-weight: 800; font-stretch: 75%; letter-spacing: .05em; text-transform: uppercase;
+  color: var(--ink-2); white-space: nowrap;
+}
+.n-tool.is-on { background: var(--ink); color: var(--paper); }
+.n-rule { width: 1px; height: 32px; flex: none; background: var(--line); }
+.n-inks { display: flex; gap: 2px; }
+.n-ink {
+  width: 48px; height: 48px; border-radius: 50%;
+  display: grid; place-items: center;
+}
+.n-ink::before {
+  content: ''; width: 34px; height: 34px; border-radius: 50%;
+  background: var(--sw);
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .22);
+}
+.n-ink.is-on { box-shadow: 0 0 0 2px var(--ink); }
+.n-sizes { display: flex; gap: 2px; }
+.n-size {
+  width: 48px; height: 48px; border-radius: 10px;
+  display: grid; place-items: center; color: var(--ink-2);
+}
+.n-size.is-on { background: var(--paper-2); color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }
+.n-size i { display: block; width: 24px; height: 3px; border-radius: 2px; background: currentColor; }
+.n-size[data-size="thick"] i { height: 7px; }
+.n-active { margin-left: auto; display: flex; align-items: baseline; gap: 5px; padding: 0 4px; white-space: nowrap; }
+.n-active .label { font-size: 12px; }
+.n-active b { font-size: 24px; line-height: 1; }
+.n-clear {
+  min-height: 52px; padding: 0 14px;
+  display: inline-flex; align-items: center; gap: 7px;
+  border-radius: 12px; background: var(--paper-2);
+  font-size: 13px; font-weight: 800; font-stretch: 75%; letter-spacing: .05em; text-transform: uppercase;
+  white-space: nowrap;
+}
+.n-clear:active { background: var(--line); }
+.n-clear--all { background: transparent; box-shadow: inset 0 0 0 2px var(--line); }
+.n-clear--all:active { background: var(--paper-2); }
+.n-tool:focus-visible, .n-ink:focus-visible, .n-size:focus-visible, .n-back:focus-visible,
+.n-clear:focus-visible, .n-note:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+/* view-only board: a 3x3 grid of landscape notes, close to the editor's shape */
+.n-board {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: 18px 20px; padding: 6px 8px 10px;
+}
+.n-note {
+  position: relative; min-width: 0; min-height: 0;
+  display: block; padding: 0; border: 0; border-radius: 3px 3px 12px 3px;
+  background: var(--note); color: inherit; text-align: left; cursor: pointer;
+  box-shadow: 0 10px 18px rgba(52, 42, 24, .16), 0 2px 3px rgba(52, 42, 24, .12);
+  transition: transform .14s var(--ease), box-shadow .14s var(--ease);
+}
+.n-note::before {
+  content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 1;
+  border-radius: inherit; pointer-events: none;
+  background: linear-gradient(155deg, rgba(255, 255, 255, .32), rgba(255, 255, 255, 0) 42%),
+    linear-gradient(180deg, rgba(255, 255, 255, .12), rgba(0, 0, 0, .03));
+}
+.n-note:active {
+  transform: translateY(-3px);
+  box-shadow: 0 16px 26px rgba(52, 42, 24, .22), 0 2px 3px rgba(52, 42, 24, .12);
+}
+.n-tape {
+  position: absolute; top: -6px; left: 50%; z-index: 3;
+  width: 58px; height: 20px;
+  display: grid; place-items: center;
+  transform: translateX(-50%) rotate(var(--tape-tilt));
+  background: rgba(255, 255, 255, .58);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  border-radius: 1px;
+  font-size: 10px; font-weight: 800; color: rgba(38, 35, 28, .38); letter-spacing: .04em;
+  pointer-events: none;
+}
+.n-canvas {
+  position: absolute; top: 12px; right: 12px; bottom: 14px; left: 12px; z-index: 2;
+  width: calc(100% - 24px); height: calc(100% - 26px);
+  touch-action: none;
+}
+.n-board .n-canvas { pointer-events: none; }
+.n-curl {
+  position: absolute; right: 0; bottom: 0; z-index: 2;
+  width: 32px; height: 32px;
+  border-bottom-right-radius: 12px;
+  background: linear-gradient(135deg, rgba(0, 0, 0, .12), rgba(0, 0, 0, .04) 38%, rgba(255, 255, 255, .22) 60%, rgba(255, 255, 255, 0) 61%);
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+  pointer-events: none;
+}
+
+/* full-screen editor */
+.n-editor {
+  position: relative; flex: 1; min-height: 0;
+  background: var(--note);
+  border-radius: 4px 4px 18px 4px;
+  box-shadow: 0 18px 34px rgba(52, 42, 24, .22), 0 2px 3px rgba(52, 42, 24, .12);
+}
+.n-editor::before {
+  content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 1;
+  border-radius: inherit; pointer-events: none;
+  background: linear-gradient(155deg, rgba(255, 255, 255, .32), rgba(255, 255, 255, 0) 42%),
+    linear-gradient(180deg, rgba(255, 255, 255, .12), rgba(0, 0, 0, .03));
+}
+.n-editor .n-tape { width: 72px; height: 22px; font-size: 11px; }
+.n-editor .n-curl { border-bottom-right-radius: 18px; }
+.n-canvas--editor {
+  top: 24px; right: 34px; bottom: 36px; left: 28px;
+  width: calc(100% - 62px); height: calc(100% - 60px);
+  cursor: crosshair;
+}
+.notes.is-eraser .n-canvas--editor { cursor: cell; }

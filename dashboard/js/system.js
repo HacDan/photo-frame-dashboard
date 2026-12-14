@@ -2,8 +2,16 @@
 (function () {
   'use strict';
   var D = window.DATA, $ = App.$;
+  // The prototype controls belong to the static demo. A live page must never show them.
+  var SERVICE = document.documentElement.getAttribute('data-homehq-service') === '1';
+  function demoEnabled() { return !SERVICE && !D.live; }
 
-  function img(seed, w, h) { return 'https://picsum.photos/seed/' + seed + '/' + w + '/' + h; }
+  // Demo data uses a public image service. A live page must never call it: all live
+  // pictures come through the data service, and the frame may have no internet access.
+  function img(seed, w, h) {
+    if (D.live) return '/img/placeholder.svg';
+    return 'https://picsum.photos/seed/' + seed + '/' + w + '/' + h;
+  }
   App.img = img;
 
   // ------------------------------------------------------------ full-screen takeovers
@@ -100,7 +108,7 @@
   App.garageOpenAlert = function () {
     App.setDevice('g-door', { state: 'open' });
     App.banner({
-      icon: 'garage', title: 'Garage open for 15 min', sub: 'No one is in the garage · Wes is 12 min away',
+      icon: 'garage', title: 'Garage open for 15 min', sub: 'No one is in the garage',
       action: 'Close garage', dismiss: 'Leave open',
       onAction: function () { App.openGarageSheet(); }
     });
@@ -133,13 +141,27 @@
       '</div>';
   }
   App.openDemo = function () {
+    if (!demoEnabled()) return;
     var el = $('#demo');
     el.innerHTML = demoHTML();
     el.classList.add('is-open');
   };
   function closeDemo() { $('#demo').classList.remove('is-open'); }
 
+  // The static demo advertises its drawer; a live page keeps the clock as a clock.
+  function syncDemoUi() {
+    var enabled = demoEnabled();
+    var clock = $('#railClock');
+    if (clock) {
+      clock.setAttribute('aria-label', enabled ? 'Clock — press and hold for demo controls' : 'Clock');
+      // On a live page the clock has no action; keep it as a clock, not a dead button.
+      clock.disabled = !enabled;
+    }
+    if (!enabled) closeDemo();
+  }
+
   function demoClick(e) {
+    if (!demoEnabled()) { closeDemo(); return; }
     var b = e.target.closest('button');
     if (!b) { if (e.target === $('#demo')) closeDemo(); return; }
     if (b.hasAttribute('data-demo-close')) return closeDemo();
@@ -166,17 +188,21 @@
   }
 
   App.on('ready', function () {
+    syncDemoUi();
     $('#demo').addEventListener('click', demoClick);
-    App.hold($('#railClock'), 700, { done: App.openDemo });
+    App.hold($('#railClock'), 700, { done: App.openDemo, enabled: demoEnabled });
     document.addEventListener('keydown', function (e) {
       if (e.target.tagName === 'INPUT') return;
       var k = e.key.toLowerCase();
-      if (k === 'd') { $('#demo').classList.contains('is-open') ? closeDemo() : App.openDemo(); }
+      if (k === 'd' && demoEnabled()) { $('#demo').classList.contains('is-open') ? closeDemo() : App.openDemo(); }
       if (k === 'a') App.setMode('ambient');
       if (k === 'n') App.setMode('night');
       if (k === 'escape') { closeDemo(); App.closeSheet(); }
-      var views = ['home', 'calendar', 'tasks', 'shopping', 'photos', 'control', 'agents'];
+      var views = ['home', 'calendar', 'tasks', 'shopping', 'photos', 'control', 'notes'];
       if (k >= '1' && k <= '7') App.go(views[+k - 1]);
     });
   });
+
+  // A live snapshot closes any open drawer and stops advertising it.
+  App.on('data', syncDemoUi);
 })();

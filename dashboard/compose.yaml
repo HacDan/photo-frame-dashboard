@@ -1,0 +1,54 @@
+services:
+  dashboard:
+    build:
+      context: .
+    image: home-dashboard:local
+    container_name: home-dashboard
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${HOMEHQ_BIND:-0.0.0.0}:${HOMEHQ_PORT:-8787}:${HOMEHQ_PORT:-8787}"
+    environment:
+      HA_URL: ${HA_URL:?Set HA_URL in dashboard/.env}
+      HA_TOKEN_FILE: /run/secrets/ha_token
+      HOMEHQ_KEY_FILE: /run/secrets/homehq_key
+      HOMEHQ_HOST: 0.0.0.0
+      HOMEHQ_PORT: "${HOMEHQ_PORT:-8787}"
+      HOMEHQ_PUBLIC_HOST: ${HOMEHQ_PUBLIC_HOST:-}
+      NASA_API_KEY: ${NASA_API_KEY:-}
+      WIKI_LANG: ${WIKI_LANG:-en}
+      IMMICH_URL: ${IMMICH_URL:-}
+      IMMICH_API_KEY_FILE: /run/secrets/immich_api_key
+      PIHOLE_URLS: ${PIHOLE_URLS:-}
+      PIHOLE_PASSWORD_FILE: /run/secrets/pihole_password
+      HOMEHQ_PIHOLE_PAUSE_MIN: ${HOMEHQ_PIHOLE_PAUSE_MIN:-5}
+    secrets:
+      - ha_token
+      - homehq_key
+      - immich_api_key
+      - pihole_password
+    volumes:
+      - ./.data:/app/.data:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  ha_token:
+    file: ./secrets/ha_token
+  homehq_key:
+    file: ./secrets/homehq_key
+  immich_api_key:
+    file: ./secrets/immich_api_key
+  pihole_password:
+    file: ./secrets/pihole_password

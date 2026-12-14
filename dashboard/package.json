@@ -5,9 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "api": "node server/index.mjs",
+    "serve": "node server/index.mjs",
+    "serve:awake": "caffeinate -is node server/index.mjs",
+    "docker:secrets": "bash scripts/docker-secrets.sh",
+    "docker:build": "docker compose build",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f --tail=100",
     "build": "vite build",
     "preview": "vite preview",
-    "deploy": "vite build && wrangler deploy"
+    "deploy": "vite build && wrangler deploy",
+    "deploy:proxmox": "bash deploy/proxmox/deploy-proxmox.sh"
   },
   "devDependencies": {
     "vite": "^8.3.1",

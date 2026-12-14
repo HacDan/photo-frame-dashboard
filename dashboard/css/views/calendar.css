@@ -48,6 +48,7 @@
 }
 .lanes { position: absolute; left: 64px; right: 0; top: 0; bottom: 0; display: grid; grid-template-columns: repeat(4, 1fr); }
 .lanes--3 { grid-template-columns: repeat(3, 1fr); }
+.lanes--many .ev-title { white-space: normal; text-overflow: clip; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; padding-right: 18px; line-height: 1.05; }
 .lane { position: relative; border-left: 1px solid var(--line); }
 .lane.is-today { background: rgba(17, 17, 17, .03); }
 .lane-fam { position: absolute; left: 0; right: 0; top: 0; bottom: 0; pointer-events: none; }
@@ -177,6 +178,8 @@
 .who-btn.is-on { background: rgb(var(--c-rgb) / .16); box-shadow: inset 0 0 0 3px var(--c); }
 .add-who--big { justify-content: space-between; }
 .add-who--big .who-btn { font-size: 22px; padding: 14px 18px; }
+.add-who--big.is-many { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; justify-content: initial; }
+.add-who--big.is-many .who-btn { min-width: 0; font-size: 18px; padding: 12px 8px; }
 .add-row { display: flex; gap: 36px; }
 
 .more-list { display: flex; flex-direction: column; gap: 8px; }

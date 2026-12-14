@@ -39,6 +39,11 @@
 .h-who small { font-size: var(--fs-min); color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .h-who small b { font-size: var(--fs-min); color: var(--c); }
 .h-who .avatar--away { background: var(--paper); }
+.h-presence.is-many { display: grid; grid-template-columns: 1fr 1fr; align-content: space-between; gap: 6px 10px; }
+.h-presence.is-many .h-who { gap: 6px; }
+.h-presence.is-many .h-who > span:not(.avatar) { flex-direction: column; align-items: flex-start; gap: 0; }
+.h-presence.is-many .h-who b { font-size: 14px; }
+.h-presence.is-many .h-who small { font-size: 10px; }
 
 /* ---- main column */
 .h-main { grid-column: 1 / 8; display: grid; grid-template-rows: 232px 1fr; gap: 16px; min-height: 0; }
@@ -52,6 +57,7 @@
 .h-hero-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .h-hero-title { font-size: 72px; line-height: .95; margin: 8px 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .h-hero-meta { font-size: 19px; opacity: .88; }
+.h-hero-allday { font-size: 14px; opacity: .7; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .h-hero-foot { margin-top: auto; display: flex; align-items: center; gap: 14px; }
 .h-hero-foot .dots i { box-shadow: 0 0 0 3px var(--c); }
 .h-hero-count { font-size: 150px; line-height: .78; letter-spacing: -.04em; text-align: right; display: flex; flex-direction: column; align-items: flex-end; justify-content: center; }
@@ -60,6 +66,13 @@
 .h-hero--empty .h-hero-title { white-space: normal; font-size: 56px; }
 
 .h-lanes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; min-height: 0; }
+.h-lanes.is-many { grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr); }
+.h-lanes.is-many .h-lane { gap: 4px; padding-top: 6px; }
+.h-lanes.is-many .h-lane-head { margin-bottom: 2px; }
+.h-lanes.is-many .h-lane-head b { font-size: 16px; }
+.h-lanes.is-many .h-ev { min-height: 52px; padding: 5px 9px; }
+.h-lanes.is-many .h-ev-n { font-size: 16px; }
+.h-lanes.is-many .h-more { min-height: 26px; font-size: 14px; }
 .h-lane { display: flex; flex-direction: column; gap: 6px; min-width: 0; border-top: 6px solid var(--c); padding-top: 10px; }
 .h-lane-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .h-lane-head b { font-size: 18px; font-weight: 800; font-stretch: 80%; text-transform: uppercase; letter-spacing: .06em; }
@@ -97,6 +110,13 @@
 .h-ring.is-done .num { color: var(--c-ink); }
 
 .h-duo { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+
+/* Live pages have no chores or shopping source yet. Hide their demo cards and let the
+   status card use the full width under the photo. */
+.home.is-live .h-chores,
+.home.is-live .h-shop { display: none; }
+.home.is-live .h-side { grid-template-rows: 1fr 150px; }
+.home.is-live .h-duo { grid-template-columns: 1fr; }
 .h-shop, .h-status { display: flex; flex-direction: column; gap: 4px; }
 .h-stat { display: flex; align-items: baseline; gap: 8px; }
 .h-stat .num { font-size: 56px; line-height: .9; }

@@ -28,17 +28,32 @@
   }
 
   function presence() {
+    var size = D.people.length > 4 ? 28 : 36;
     return D.people.map(function (p) {
-      var sub = p.home ? 'Home' : (p.eta ? '<b>ETA ' + p.eta + ' min</b>' : p.status);
+      var sub = p.home ? 'Home' : (p.eta ? '<b>ETA ' + App.esc(p.eta) + ' min</b>' : App.esc(p.status));
       return '<div class="h-who' + (p.home ? ' is-home' : '') + '" style="' + App.pstyle(p) + '">' +
-        App.avatar(p, 36, p.home ? '' : 'avatar--away') +
-        '<span><b>' + p.name + '</b><small>' + sub + '</small></span></div>';
+        App.avatar(p, size, p.home ? '' : 'avatar--away') +
+        '<span><b>' + App.esc(p.name) + '</b><small>' + sub + '</small></span></div>';
     }).join('');
   }
 
   function hero() {
     var e = App.nextEvent(), now = App.now();
     if (!e) {
+      var all = App.allDayOn(now);
+      if (all.length) {
+        var a = all[0], ap = App.evColor(a);
+        var whoA = a.people.map(function (id) { return App.person(id).name; });
+        var whoAText = App.isFamily(a) ? 'Everyone' : whoA.join(' + ');
+        return '<button class="h-hero" style="' + App.pstyle(ap) + '" data-ev="' + a.id + '">' +
+          '<div class="h-hero-main">' +
+          '  <div class="label label--on">All day' + (all.length > 1 ? ' · +' + (all.length - 1) + ' more' : '') + '</div>' +
+          '  <div class="h-hero-title serif">' + App.esc(a.title) + '</div>' +
+          '  <div class="h-hero-meta">' + App.esc(whoAText) + (a.loc ? ' · ' + App.esc(a.loc) : '') + '</div>' +
+          '</div>' +
+          '<div class="h-hero-count num" style="font-size:64px;line-height:.9">All<span style="font-size:20px;letter-spacing:.12em;display:block">day</span></div>' +
+          '</button>';
+      }
       var tomorrow = App.timedOn(App.addDays(now, 1))[0];
       return '<div class="h-hero h-hero--empty" data-go="calendar">' +
         '<div class="label label--light">Rest of today</div>' +
@@ -60,11 +75,13 @@
         ? '<span class="pill pill--alert"><i class="pulse"></i>Leave now</span>'
         : '<span class="pill' + (leave <= 15 ? ' pill--soon' : '') + '">' + App.icon('car', 20) + 'Leave in ' + App.fmt.mins(leave) + '</span>';
     }
+    var allDay = App.allDayOn(now).filter(App.isFamily);
+    var allDayLine = allDay.length ? '<div class="h-hero-allday">All day · ' + allDay.map(function (x) { return App.esc(x.title); }).join(' · ') + '</div>' : '';
     return '<button class="h-hero" style="' + App.pstyle(p) + '" data-ev="' + e.id + '">' +
       '<div class="h-hero-main">' +
       '  <div class="label label--on">Next up · ' + App.esc(whoText) + '</div>' +
       '  <div class="h-hero-title serif">' + App.esc(e.title) + '</div>' +
-      '  <div class="h-hero-meta">' + App.fmt.range(e.start, e.end) + (e.loc ? ' · ' + App.esc(e.loc) : '') + '</div>' +
+      '  <div class="h-hero-meta">' + App.fmt.range(e.start, e.end) + (e.loc ? ' · ' + App.esc(e.loc) : '') + '</div>' + allDayLine +
       '  <div class="h-hero-foot">' + (e.people.length > 1 ? App.dots(e.people, 22) : '') + leavePill + '</div>' +
       '</div>' + big + '</button>';
   }
@@ -72,14 +89,14 @@
   function lanes() {
     var now = App.now();
     return D.people.map(function (p) {
-      var list = App.timedOn(now, p.id).filter(function (e) { return e.end > now; });
-      var shown = list.slice(0, 3), more = list.length - shown.length;
+      var list = App.allDayOn(now, p.id).filter(function (e) { return !App.isFamily(e); }).concat(App.timedOn(now, p.id).filter(function (e) { return e.end > now; }));
+      var shown = list.slice(0, D.people.length > 4 ? 1 : 3), more = list.length - shown.length;
       return '<div class="h-lane" style="' + App.pstyle(p) + '">' +
-        '<div class="h-lane-head">' + App.avatar(p, 30) + '<b>' + p.name + '</b></div>' +
+        '<div class="h-lane-head">' + App.avatar(p, 30) + '<b>' + App.esc(p.name) + '</b></div>' +
         (list.length ? shown.map(function (e) {
-          var cur = e.start <= now;
+          var cur = !e.allDay && e.start <= now;
           return '<button class="h-ev' + (cur ? ' is-now' : '') + '" data-ev="' + e.id + '">' +
-            '<span class="h-ev-t">' + (cur ? 'Now' : App.fmt.time(e.start, false)) + '</span>' +
+            '<span class="h-ev-t">' + (e.allDay ? 'All day' : (cur ? 'Now' : App.fmt.time(e.start, false))) + '</span>' +
             '<span class="h-ev-n">' + App.esc(e.title) + '</span></button>';
         }).join('') : '<div class="h-free serif"><i>Free</i> the rest of the day</div>') +
         (more > 0 ? '<button class="h-more" data-go="calendar">+' + more + ' more</button>' : '') +
@@ -95,23 +112,26 @@
   }
   App.ring = ring;
 
+  // Chores and shopping have no live source yet. A live page hides both demo cards.
   function chores() {
+    if (D.live) return '';
     var r = App.currentRoutine();
     var who = D.people.map(function (p) { return p.id; }).concat(['any']);
-    return '<div class="label">Chores · ' + r.name + '</div><div class="h-rings">' + who.map(function (id) {
+    return '<div class="label">Chores · ' + r.name + (D.live ? ' <span class="live-demo">Demo</span>' : '') + '</div><div class="h-rings">' + who.map(function (id) {
       var list = D.chores.filter(function (c) { return c.r === r.id && c.who === id; });
       if (!list.length) return '';
       var done = list.filter(function (c) { return c.done; }).length;
       var p = App.person(id);
       return '<div class="h-ring' + (done === list.length ? ' is-done' : '') + '" style="' + App.pstyle(p) + '">' + ring(done, list.length, 64) +
-        '<b class="num">' + (done === list.length ? '✓' : done + '/' + list.length) + '</b><span>' + (id === 'any' ? 'Anyone' : p.name) + '</span></div>';
+        '<b class="num">' + (done === list.length ? '✓' : done + '/' + list.length) + '</b><span>' + App.esc(id === 'any' ? 'Anyone' : p.name) + '</span></div>';
     }).join('') + '</div>';
   }
 
   function shopping() {
+    if (D.live) return '';
     var open = D.groceries.filter(function (g) { return !g.done; });
     var recent = open.slice(-3).reverse();
-    return '<div class="label">Shopping</div>' +
+    return '<div class="label">Shopping' + (D.live ? ' <span class="live-demo">Demo</span>' : '') + '</div>' +
       '<div class="h-stat"><span class="num">' + open.length + '</span><small>items to get</small></div>' +
       '<ul class="h-recent">' + recent.map(function (g) {
         return '<li><i></i>' + App.esc(g.name) + '</li>';
@@ -119,19 +139,37 @@
   }
 
   function status() {
+    var H = D.homeStatus;
+    if (H) {
+      var liveLights = H.lightsOn || 0;
+      var secure = H.hasLocks ? !!H.locked : null;
+      var secText = secure == null ? 'No lock' : secure ? 'All locked' : ((H.unlocked && H.unlocked[0]) ? H.unlocked[0] + ' unlocked' : 'Door unlocked');
+      var stale = D.live && D.live.source === 'stale';
+      var updatedAt = D.live && D.live.updated ? new Date(D.live.updated) : null;
+      var updated = updatedAt && !isNaN(+updatedAt) ? 'Updated ' + App.fmt.time(updatedAt) : '';
+      return '<div class="label">Home <span class="live-demo" title="' + App.esc(updated) + '">' + (stale ? 'Stale' : 'Live') + '</span></div>' +
+        '<div class="h-st-row">' + App.icon('bulb', 24) + '<b class="num">' + liveLights + '</b><span>lights on</span></div>' +
+        '<div class="h-st-row' + (secure === false ? ' is-warn' : '') + '">' + App.icon(secure === false ? 'unlock' : 'lock', 24) + '<span>' + App.esc(secText) + '</span></div>';
+    }
     var lights = D.devices.filter(function (d) { return d.type === 'light' && d.on; }).length;
     var unlocked = D.devices.filter(function (d) { return d.type === 'lock' && !d.locked; });
     var garage = D.devices.filter(function (d) { return d.type === 'garage'; })[0];
-    var secure = !unlocked.length && garage.state === 'closed';
-    var secText = secure ? 'All locked' : (garage.state !== 'closed' ? 'Garage open' : unlocked[0].name + ' unlocked');
+    var garageOpen = garage && garage.state !== 'closed';
+    var secure = !unlocked.length && !garageOpen;
+    var secText = secure ? 'All locked' : (garageOpen ? 'Garage open' : unlocked[0].name + ' unlocked');
     return '<div class="label">Home</div>' +
       '<div class="h-st-row">' + App.icon('bulb', 24) + '<b class="num">' + lights + '</b><span>lights on</span></div>' +
-      '<div class="h-st-row' + (secure ? '' : ' is-warn') + '">' + App.icon(secure ? 'lock' : 'unlock', 24) + '<span>' + secText + '</span></div>' +
-      '<div class="h-st-row">' + App.icon('thermo', 24) + '<b class="num">' + D.climate.current + '°</b><span>inside</span></div>';
+      '<div class="h-st-row' + (secure ? '' : ' is-warn') + '">' + App.icon(secure ? 'lock' : 'unlock', 24) + '<span>' + App.esc(secText) + '</span></div>';
   }
 
   function paint() {
     var el = V.el;
+    var home = el.querySelector('.home');
+    if (home) home.classList.toggle('is-live', !!D.live);
+    var laneGrid = el.querySelector('.h-lanes');
+    if (laneGrid) laneGrid.classList.toggle('is-many', D.people.length > 4);
+    var presenceEl = el.querySelector('.h-presence');
+    if (presenceEl) presenceEl.classList.toggle('is-many', D.people.length > 4);
     el.querySelector('.h-clock').innerHTML = clock();
     el.querySelector('.h-weather').innerHTML = weather();
     el.querySelector('.h-presence').innerHTML = presence();
@@ -140,11 +178,12 @@
     el.querySelector('.h-chores').innerHTML = chores();
     el.querySelector('.h-shop').innerHTML = shopping();
     el.querySelector('.h-status').innerHTML = status();
+    if (V.slides && V.slides.current) photoCaption(V.slides.current);
   }
 
   function photoCaption(s) {
     var m = App.photoMeta(s.photos[0]);
-    V.el.querySelector('.h-photo-cap').innerHTML = '<b>' + (m.onThisDay ? 'On this day · ' : '') + m.kicker + '</b><span>' + App.esc(m.place) + '</span>';
+    V.el.querySelector('.h-photo-cap').innerHTML = '<b>' + (m.onThisDay ? 'On this day · ' : '') + App.esc(m.kicker) + '</b><span>' + App.esc(m.place) + '</span>' + (D.live && !D.photosLive && D.photos.length ? '<span class="live-demo">Demo</span>' : '');
   }
 
   App.register('home', {
@@ -155,7 +194,7 @@
           '<div class="h-clock" data-go="calendar"></div>' +
           '<div class="h-weather"></div>' +
           '<div class="h-presence"></div>' +
-          '<div class="h-main"><div class="h-hero-slot"></div><div class="h-lanes" style="grid-template-columns:repeat(' + D.people.length + ',1fr)"></div></div>' +
+          '<div class="h-main"><div class="h-hero-slot"></div><div class="h-lanes"></div></div>' +
           '<div class="h-side">' +
           '  <button class="h-photo" data-go="photos"><div class="h-photo-stage"></div><div class="h-photo-cap"></div></button>' +
           '  <button class="h-chores card" data-go="tasks"></button>' +

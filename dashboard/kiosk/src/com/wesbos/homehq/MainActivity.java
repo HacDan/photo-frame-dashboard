@@ -112,6 +112,7 @@ public class MainActivity extends Activity {
   // A retry is queued: keep the offline screen up until it runs, even if the failed load "finishes".
   private boolean retryPending;
   private boolean resumed;
+  private boolean pageTouchActive;
   private LinearLayout offline;
   private TextView offlineTitle, offlineText;
   private Button signIn;
@@ -186,6 +187,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onCreate(Bundle state) {
     super.onCreate(state);
+    new Thread(this::applyCpuMode, "cpu-mode").start();
     applyDebugFlag(getIntent());
     applyHomeFlag(getIntent());
     applyBootanimFlag(getIntent());
@@ -812,6 +814,32 @@ public class MainActivity extends Activity {
     super.onDestroy();
   }
 
+  /** Keeps all four cores online in performance mode after every start, including boot. */
+  private void applyCpuMode() {
+    String cmd = "for c in 0 1 2 3; do " +
+        "echo 1 > /sys/devices/system/cpu/cpu$c/online 2>/dev/null; " +
+        "echo performance > /sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor 2>/dev/null; " +
+        "done";
+    try {
+      Process p = Runtime.getRuntime().exec(new String[]{"/system/xbin/su", "0"});
+      p.getOutputStream().write((cmd + "\nexit\n").getBytes("UTF-8"));
+      p.getOutputStream().flush();
+      int code = p.waitFor();
+      StringBuilder error = new StringBuilder();
+      try (java.io.BufferedReader r = new java.io.BufferedReader(
+          new java.io.InputStreamReader(p.getErrorStream()))) {
+        String line;
+        while ((line = r.readLine()) != null) error.append(line).append(' ');
+      }
+      Log.i(TAG, "CPU performance exit " + code + (error.length() > 0 ? ": " + error : ""));
+    } catch (IOException | InterruptedException e) {
+      Log.w(TAG, "CPU performance mode unavailable: " + e.getMessage());
+    }
+    if (!isFinishing()) {
+      handler.postDelayed(() -> new Thread(this::applyCpuMode, "cpu-mode").start(), 30000);
+    }
+  }
+
   /** Remote debugging only when explicitly requested; any normal launch turns it back off. */
   private void applyDebugFlag(Intent intent) {
     boolean debug = intent != null && intent.getBooleanExtra("debug", false);
@@ -916,15 +944,15 @@ public class MainActivity extends Activity {
     Log.i(TAG, "Start after boot " + (boot ? "on" : "off"));
   }
 
-  /** Watches for the two-finger exit hold; all touches still go to the page (after a stale-touch reset). */
+  /** Watches for the two-finger exit hold; all touches still go to the page. */
   @Override
   public boolean dispatchTouchEvent(MotionEvent e) {
     switch (e.getActionMasked()) {
       case MotionEvent.ACTION_DOWN:
-        // Android sends DOWN only when every earlier finger has lifted. If the page still holds a
-        // touch from before (see cancelPageTouches), clear it first so this tap is not read as a
-        // second finger. With no stale touch the cancel is a no-op.
-        cancelPageTouches();
+        // Only clear a touch from an earlier gesture that never ended. Sending a cancel on every
+        // finger-down made the page process an extra event before each real touch.
+        if (pageTouchActive) cancelPageTouches();
+        pageTouchActive = true;
         break;
       case MotionEvent.ACTION_POINTER_DOWN:
         if (e.getPointerCount() == 2) {
@@ -952,8 +980,11 @@ public class MainActivity extends Activity {
         }
         break;
       case MotionEvent.ACTION_POINTER_UP:
+        cancelExit();
+        break;
       case MotionEvent.ACTION_UP:
       case MotionEvent.ACTION_CANCEL:
+        pageTouchActive = false;
         cancelExit();
         break;
       default:
@@ -976,6 +1007,7 @@ public class MainActivity extends Activity {
    * does nothing.
    */
   private void cancelPageTouches() {
+    pageTouchActive = false;
     if (web == null) return;
     // The stuck touch was pointer id 1 (the second finger of the hold), so a single-pointer cancel
     // (id 0) left it in place. Name every id the panel can use; the page ignores ids it isn't holding.
