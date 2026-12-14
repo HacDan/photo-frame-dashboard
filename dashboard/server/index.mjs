@@ -813,7 +813,9 @@ function buildCameras(states) {
     return {
       id,
       name: entry.name || attrs.friendly_name || id,
-      available: state.state !== 'unavailable',
+      // Agent DVR keeps a disconnected camera in the "idle" state. Its `connected`
+      // flag is the real test; without it the dashboard gets an offline placeholder.
+      available: state.state !== 'unavailable' && attrs.connected !== false,
     };
   }).filter(Boolean);
 }

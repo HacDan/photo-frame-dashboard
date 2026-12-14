@@ -16,10 +16,18 @@
   }
 
   function card(c) {
-    return '<button class="cam-tile' + (c.available === false ? ' is-unavailable' : '') + '" data-cam="' + App.esc(c.id) + '">' +
-      '<img src="' + src(c) + '" alt="' + App.esc(c.name) + '">' +
+    var name = App.esc(c.name);
+    if (c.available === false) {
+      // Do not show the white offline placeholder that the camera service sends.
+      return '<button class="cam-tile is-unavailable" data-cam="' + App.esc(c.id) + '">' +
+        '<span class="cam-tile-off">' + App.icon('camera', 40) + '<b>Unavailable</b></span>' +
+        '<span class="cam-tile-name">' + name + '</span>' +
+        '</button>';
+    }
+    return '<button class="cam-tile" data-cam="' + App.esc(c.id) + '">' +
+      '<img src="' + src(c) + '" alt="' + name + '">' +
       '<span class="cam-tile-age">' + ageText() + '</span>' +
-      '<span class="cam-tile-name">' + App.esc(c.name) + '</span>' +
+      '<span class="cam-tile-name">' + name + '</span>' +
       '</button>';
   }
 
@@ -66,11 +74,13 @@
     App.$$('.cam-tile', V.el).forEach(function (tile) {
       var c = list().filter(function (x) { return x.id === tile.dataset.cam; })[0];
       if (!c) return;
-      if (c.available === false) {
-        tile.classList.add('is-unavailable');
+      var off = c.available === false;
+      if (off !== tile.classList.contains('is-unavailable')) {
+        // The camera went offline or came back; swap the whole card.
+        tile.outerHTML = card(c);
         return;
       }
-      tile.classList.remove('is-unavailable');
+      if (off) return;
       var img = tile.querySelector('img');
       if (img) img.src = src(c);
     });

@@ -37,6 +37,13 @@
   font-size: 22px; font-weight: 800; font-stretch: 80%; letter-spacing: .02em;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.cam-tile.is-unavailable { background: #252525; }
+.cam-tile-off {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 1;
+  display: grid; place-items: center; align-content: center; gap: 10px;
+  color: rgba(255, 255, 255, .58);
+}
+.cam-tile-off b { font-size: 13px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
 .cam-tile.is-unavailable img { opacity: .25; filter: grayscale(1); }
 
 .cameras-empty {
