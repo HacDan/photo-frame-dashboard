@@ -10,6 +10,7 @@ import './views/tasks.js';
 import './views/shopping.js';
 import './views/photos.js';
 import './views/control.js';
+import './views/cameras.js';
 import './views/notes.js';
 import './views/ambient.js';
 import './diag.js';

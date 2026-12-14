@@ -62,6 +62,24 @@ async function shrinkOrOriginal(body, type, name, size) {
   }
 }
 
+// Camera snapshots change every few seconds, so resize them without the photo cache.
+async function resizeCamera(body, width) {
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn('convert', ['-', '-resize', width + 'x>', '-strip', '-quality', '82', 'jpg:-'],
+      { stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks = [];
+    const errors = [];
+    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    child.stderr.on('data', (chunk) => errors.push(chunk));
+    child.on('error', reject);
+    child.on('close', (code) => code === 0 ? resolve(Buffer.concat(chunks)) :
+      reject(new Error('convert ' + code + ': ' + Buffer.concat(errors).toString().slice(0, 160))));
+    child.stdin.end(body);
+  });
+  if (!out.length) throw new Error('convert returned no image');
+  return { type: 'image/jpeg', body: out };
+}
+
 const PALETTE = [
   { color: '#2D5BFF', rgb: '45 91 255', ink: '#FFFFFF' },
   { color: '#E4007C', rgb: '228 0 124', ink: '#FFFFFF' },
@@ -1489,7 +1507,15 @@ const server = createServer(async (req, res) => {
       return;
     }
     try {
-      const image = await haImage('/api/camera_proxy/' + encodeURIComponent(entityId));
+      let image = await haImage('/api/camera_proxy/' + encodeURIComponent(entityId));
+      const width = Number(new URL(req.url, 'http://localhost').searchParams.get('w'));
+      if (Number.isFinite(width) && width >= 160 && width <= 1280) {
+        try {
+          image = await resizeCamera(image.body, Math.round(width));
+        } catch (error) {
+          console.warn('[home] Camera resize: ' + error.message + '; serving the original.');
+        }
+      }
       res.writeHead(200, {
         'Content-Type': image.type,
         'Content-Length': image.body.length,

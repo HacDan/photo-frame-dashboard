@@ -554,9 +554,10 @@
     });
   };
 
-  App.cameraSheet = function (c) {
+  App.cameraSheet = function (c, age) {
     if (!c) return;
-    App.sheet('<div class="cam-big" data-big-cam="' + App.esc(c.id) + '"><img src="' + camSrc(c, 1200) + '" alt=""><div class="cam-big-bar"><span class="tk-live"><i></i>' + App.esc(c.name) + '</span><span class="label label--light cam-old">Snapshot · ' + V.camAge + 's ago</span></div></div>', { cls: 'sheet--cam' });
+    var shown = age == null ? V.camAge : Math.max(0, age);
+    App.sheet('<div class="cam-big" data-big-cam="' + App.esc(c.id) + '"><img src="' + camSrc(c, 1200) + '" alt=""><div class="cam-big-bar"><span class="tk-live"><i></i>' + App.esc(c.name) + '</span><span class="label label--light cam-old">Snapshot · ' + shown + 's ago</span></div></div>', { cls: 'sheet--cam' });
   };
 
   function listSheet(kind) {
