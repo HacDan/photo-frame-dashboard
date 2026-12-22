@@ -1,39 +1,62 @@
 // Shopping: shared live list (frame) or demo list, with quick-add and usuals.
-import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, groupByArea, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
+import { AREAS, DEFAULT_STORE, STORES, catalogEntry, catalogMatches, categorize, createShoppingClient, groupByArea, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
 
 (function () {
   'use strict';
   var D = window.DATA;
-  var V = { el: null, store: 'all', query: '', drawer: false, pending: {}, flash: null, qtyBusy: {} };
+  var V = { el: null, store: 'all', query: '', drawer: false, pending: {}, flash: null, qtyBusy: {}, moving: {} };
   var liveClient = createShoppingClient(function (extra) { return App.apiHeaders(extra || {}); }, function (data) { applyLive(data); });
 
   function isLive() { return !!D.live; }
   function liveList() { return D.shopping && Array.isArray(D.shopping.items) ? D.shopping.items : []; }
   function allItems() { return isLive() ? liveList() : D.groceries; }
+  function liveStores() {
+    var list = D.shopping && D.shopping.stores;
+    return Array.isArray(list) && list.length ? list : STORES;
+  }
+  function activeStore() {
+    var stores = liveStores();
+    for (var i = 0; i < stores.length; i++) if (stores[i].id === V.store) return stores[i];
+    return stores[0] || { id: DEFAULT_STORE, name: 'Grocery', place: '', areas: AREAS.slice(), defaultAreas: AREAS.slice() };
+  }
+  function activeStoreId() { return activeStore().id; }
+  function inStore(g) {
+    if (isLive()) return (g.store || DEFAULT_STORE) === activeStoreId();
+    return V.store === 'all' || g.store === V.store;
+  }
   function byId(id) { return allItems().filter(function (x) { return x.id === id; })[0]; }
-  function open() { return allItems().filter(function (g) { return !g.done && (isLive() || V.store === 'all' || g.store === V.store); }); }
-  function done() { return allItems().filter(function (g) { return g.done && (isLive() || V.store === 'all' || g.store === V.store); }); }
+  function open() { return allItems().filter(function (g) { return !g.done && inStore(g); }); }
+  function done() { return allItems().filter(function (g) { return g.done && inStore(g); }); }
 
   function catOf(g) { return g.cat || categorize(g.name); }
   function find(name, isDone) {
-    return allItems().filter(function (g) { return !!g.done === isDone && g.name.toLowerCase() === name.toLowerCase(); })[0];
+    return allItems().filter(function (g) { return (!isLive() || inStore(g)) && !!g.done === isDone && g.name.toLowerCase() === name.toLowerCase(); })[0];
+  }
+  function otherStore(g) {
+    if (!isLive()) return null;
+    var cur = g.store || DEFAULT_STORE;
+    var stores = liveStores();
+    for (var i = 0; i < stores.length; i++) if (stores[i].id !== cur) return stores[i];
+    return null;
   }
 
   function row(g) {
     var busy = isLive() && V.qtyBusy[g.id];
-    return '<div class="s-row' + (V.pending[g.id] ? ' is-checking' : '') + '" data-id="' + g.id + '">' +
+    var target = otherStore(g);
+    return '<div class="s-row' + (V.pending[g.id] ? ' is-checking' : '') + (V.moving[g.id] ? ' is-moving' : '') + '" data-id="' + g.id + '">' +
       '<button class="s-hit" data-check="' + g.id + '">' +
       '<span class="s-box">' + App.icon('check', 22) + '</span>' +
       '<span class="s-name"><b>' + App.esc(g.name) + '</b>' + (g.note ? '<small>' + App.esc(g.note) + '</small>' : '') + '</span>' +
       (!isLive() && V.store === 'all' && g.store === 'costco' ? '<span class="s-store">Costco</span>' : '') +
       '</button>' +
+      (target ? '<button type="button" class="s-move" data-move-store="' + App.esc(g.id) + '" data-store="' + App.esc(target.id) + '" aria-label="Move ' + App.esc(g.name) + ' to ' + App.esc(target.name) + '"' + (V.moving[g.id] ? ' disabled' : '') + '>→ ' + App.esc(target.name) + '</button>' : '') +
       '<div class="s-qty"><button data-qty="-1" data-id="' + g.id + '" aria-label="Less"' + (busy ? ' disabled' : '') + '>' + App.icon('minus', 22) + '</button><span class="num">' + g.qty + '</span><button data-qty="1" data-id="' + g.id + '" aria-label="More"' + (busy ? ' disabled' : '') + '>' + App.icon('plus', 22) + '</button></div>' +
       '</div>';
   }
 
   function listHTML() {
     var items = open();
-    var groups = groupByArea(items, isLive() ? (D.shopping && D.shopping.areas) : D.catOrder[V.store]);
+    var groups = groupByArea(items, isLive() ? activeStore().areas : (D.catOrder[V.store] || D.catOrder.all));
     var d = done();
     return (items.length ? groups.map(function (gr) {
       return '<div class="s-cat" data-cat="' + gr.cat + '"><div class="s-cat-h"><span class="label">' + gr.cat + '</span><span class="label" data-cat-count>' + gr.items.length + '</span></div>' + gr.items.map(row).join('') + '</div>';
@@ -112,6 +135,9 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
 
   function paintList() { var l = V.el.querySelector('.s-list'); var st = l.scrollTop; l.innerHTML = listHTML(); l.scrollTop = st; paintHead(); }
   function paintSuggest() { V.el.querySelector('.s-suggest').innerHTML = suggestHTML(); }
+  function storeTab(s) {
+    return '<span class="s-store-lab">' + App.esc(s.name) + (s.place ? '<small>' + App.esc(s.place) + '</small>' : '') + '</span>';
+  }
   function paintHead() {
     var all = allItems().filter(function (g) { return !g.done; });
     V.el.querySelector('.s-count').innerHTML = '<span class="num">' + open().length + '</span> to get';
@@ -119,8 +145,12 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
     if (orderBtn) orderBtn.hidden = !isLive();
     var storesEl = V.el.querySelector('.s-stores');
     if (isLive()) {
-      storesEl.hidden = true;
-      storesEl.innerHTML = '';
+      storesEl.hidden = false;
+      var active = activeStoreId();
+      storesEl.innerHTML = liveStores().map(function (s) {
+        var n = all.filter(function (g) { return (g.store || DEFAULT_STORE) === s.id; }).length;
+        return '<button class="' + (active === s.id ? 'is-on' : '') + '" data-store="' + App.esc(s.id) + '">' + storeTab(s) + ' <span class="num">' + n + '</span></button>';
+      }).join('');
       return;
     }
     storesEl.hidden = false;
@@ -171,17 +201,20 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
   function liveAdd(raw) {
     var name = String(raw || '').trim();
     if (!name) return;
+    var storeId = activeStoreId();
+    var store = activeStore();
     var input = V.el.querySelector('.s-input');
     V.query = '';
     if (input) input.value = '';
     paintSuggest();
-    liveClient.add(name).then(function (data) {
+    liveClient.add(name, storeId).then(function (data) {
       var item = data.item || null;
       liveChanged();
       if (item) flash(item);
+      var to = storeId === DEFAULT_STORE ? '' : ' to ' + App.esc(store.name);
       var msg = item && item.qty > 1
-        ? 'Already on the list · now <b>×' + item.qty + '</b> ' + App.esc(item.name)
-        : 'Added <b>' + App.esc(item ? item.name : name) + '</b>';
+        ? 'Already on ' + App.esc(store.name) + ' list · now <b>×' + item.qty + '</b> ' + App.esc(item.name)
+        : 'Added <b>' + App.esc(item ? item.name : name) + '</b>' + to;
       App.toast(msg, { icon: 'cart', ms: 3000 });
     }).catch(function (error) {
       V.query = name;
@@ -224,6 +257,35 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
     }).catch(liveError);
   }
 
+  function liveMoveStore(g, targetId) {
+    if (!g || V.moving[g.id]) return;
+    var from = g.store || DEFAULT_STORE;
+    if (from === targetId) return;
+    var target = null;
+    liveStores().forEach(function (s) { if (s.id === targetId) target = s; });
+    if (!target) return;
+    V.moving[g.id] = true;
+    var rowEl = V.el.querySelector('.s-list [data-id="' + g.id + '"]');
+    if (rowEl) rowEl.classList.add('is-moving');
+    liveClient.setStore(g.id, targetId).then(function () {
+      delete V.moving[g.id];
+      liveChanged();
+      App.toast('<b>' + App.esc(g.name) + '</b> moved to ' + App.esc(target.name), {
+        icon: 'cart',
+        undo: function () {
+          liveClient.setStore(g.id, from).then(function () {
+            liveChanged();
+            App.toast('<b>' + App.esc(g.name) + '</b> moved back', { icon: 'cart', ms: 2200 });
+          }).catch(liveError);
+        }
+      });
+    }).catch(function (error) {
+      delete V.moving[g.id];
+      liveChanged();
+      liveError(error);
+    });
+  }
+
   function liveQty(g, delta) {
     if (V.qtyBusy[g.id]) return;
     var prev = g.qty;
@@ -248,12 +310,14 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
   }
 
   function liveClear() {
-    liveClient.clearDone().then(function (data) {
+    var storeId = activeStoreId();
+    var store = activeStore();
+    liveClient.clearDone(storeId).then(function (data) {
       var cleared = Array.isArray(data.cleared) ? data.cleared : [];
       V.drawer = false;
       liveChanged();
       if (!cleared.length) return;
-      App.toast('Cleared ' + cleared.length + ' item' + (cleared.length === 1 ? '' : 's'), {
+      App.toast('Cleared ' + cleared.length + ' item' + (cleared.length === 1 ? '' : 's') + (storeId === DEFAULT_STORE ? '' : ' from ' + App.esc(store.name)), {
         icon: 'check',
         undo: function () {
           liveClient.restore(cleared).then(function () {
@@ -272,15 +336,17 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
 
   function liveOrderSheet() {
     if (!isLive()) return;
-    var current = movableAreas(D.shopping && D.shopping.areas);
-    var defaults = movableAreas(D.shopping && D.shopping.defaultAreas);
+    var store = activeStore();
+    var current = movableAreas(store.areas);
+    var defaults = movableAreas(store.defaultAreas);
     var order = current.slice();
     var busy = false;
+    var placeText = store.name + (store.place ? ' in ' + store.place : '');
     App.sheet(
       '<div class="sheet-pad s-order-sheet">' +
-        '<div class="label">Family setting</div>' +
+        '<div class="label">Family setting · ' + App.esc(store.name) + (store.place ? ' · ' + App.esc(store.place) : '') + '</div>' +
         '<h2 class="serif sheet-h">Store order</h2>' +
-        '<p class="sheet-p s-order-p">Put areas in the order you walk your store. Use the arrows to move an area. Other is always last.</p>' +
+        '<p class="sheet-p s-order-p">Put areas in the order you walk ' + App.esc(placeText) + '. Use the arrows to move an area. Other is always last.</p>' +
         '<ul class="s-order-list" data-order-list></ul>' +
         '<button type="button" class="s-order-reset" data-order-reset>Reset to default</button>' +
         '<div class="sheet-actions s-order-actions">' +
@@ -322,10 +388,10 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
             if (busy || sameAreas(order, current)) return;
             busy = true;
             draw();
-            liveClient.setAreas(order.slice()).then(function () {
+            liveClient.setAreas(order.slice(), store.id).then(function () {
               close();
               liveChanged();
-              App.toast('Store order saved', { icon: 'check', ms: 2600 });
+              App.toast(App.esc(store.name) + ' store order saved', { icon: 'check', ms: 2600 });
             }).catch(function (error) {
               busy = false;
               draw();
@@ -424,6 +490,11 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
   function onClick(e) {
     var t;
     if ((t = e.target.closest('[data-order-open]'))) return liveOrderSheet();
+    if ((t = e.target.closest('[data-move-store]'))) {
+      var moving = byId(t.dataset.moveStore);
+      if (moving) liveMoveStore(moving, t.dataset.store);
+      return;
+    }
     if ((t = e.target.closest('[data-check]'))) {
       var g = byId(t.dataset.check);
       if (!g) return;
@@ -442,7 +513,14 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
       return;
     }
     if ((t = e.target.closest('[data-add]'))) return add(t.dataset.add);
-    if ((t = e.target.closest('[data-store]'))) { V.store = t.dataset.store; return paintList(); }
+    if ((t = e.target.closest('[data-store]'))) {
+      if (isLive() && !liveStores().some(function (s) { return s.id === t.dataset.store; })) return;
+      V.store = t.dataset.store;
+      V.drawer = false;
+      paintList();
+      paintSuggest();
+      return;
+    }
     if ((t = e.target.closest('[data-drawer]'))) { V.drawer = !V.drawer; return paintList(); }
     if ((t = e.target.closest('[data-revive]'))) {
       var r = byId(t.dataset.revive);
@@ -466,7 +544,12 @@ import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, 
   App.register('shopping', {
     show: function (el) {
       if (!V.el) { V.el = el; el.addEventListener('click', onClick); }
-      if (isLive()) V.store = 'all';
+      if (isLive()) {
+        var ids = liveStores().map(function (s) { return s.id; });
+        if (ids.indexOf(V.store) < 0) V.store = ids[0] || DEFAULT_STORE;
+      } else {
+        V.store = 'all';
+      }
       render();
     }
   });

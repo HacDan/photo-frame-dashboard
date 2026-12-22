@@ -164,6 +164,9 @@
 .h-chores-list li { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 16px; line-height: 1.25; }
 .h-chores-list li i { width: 7px; height: 7px; border-radius: 50%; background: var(--ink); flex: none; }
 .h-chores-list li span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.h-chores-list li.is-done { color: var(--mute); }
+.h-chores-list li.is-done i { background: transparent; box-shadow: inset 0 0 0 2px var(--mute); }
+.h-chores-list li.is-done span { text-decoration: line-through; text-decoration-thickness: 2px; }
 .h-chores-empty { font-size: 18px; color: var(--mute); }
 .h-rings { display: flex; justify-content: space-between; }
 .h-ring { position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; }
@@ -195,6 +198,14 @@
 .h-recent li { font-size: 16px; display: flex; align-items: center; gap: 8px; white-space: nowrap; overflow: hidden; line-height: 1.35; }
 .h-recent i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); flex: none; }
 .h-shop-empty { font-size: 16px; color: var(--mute); margin-top: 4px; }
+.h-shop-stores { display: flex; align-items: baseline; gap: 14px; min-width: 0; }
+.h-shop-store { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.h-shop-store i { font-style: normal; font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--mute); white-space: nowrap; }
+.h-shop-store b { font-size: 30px; line-height: .95; font-weight: 800; }
+.h-recent--live { display: flex; flex-direction: column; gap: 1px; }
+.h-recent--live li { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 14px; line-height: 1.2; min-width: 0; }
+.h-recent--live .h-recent-n { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.h-recent--live em { flex: none; font-style: normal; font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--mute); }
 .h-st-row { display: flex; align-items: center; gap: 8px; font-size: 17px; min-height: 30px; }
 .h-st-row b { font-size: 24px; }
 .h-st-row span { color: var(--ink-2); }

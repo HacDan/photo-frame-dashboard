@@ -10,9 +10,9 @@
 .t-bar i { display: block; height: 100%; background: var(--ink); border-radius: 6px; }
 
 .ch-lanes { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
-.ch-lanes.is-many { grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(2, 1fr); }
+.ch-lanes.is-many { grid-template-columns: repeat(var(--cols, 4), 1fr); grid-template-rows: repeat(2, 1fr); }
 .ch-lane { display: flex; flex-direction: column; min-height: 0; background: var(--card); border-radius: var(--r); overflow: hidden; position: relative; }
-.ch-head { display: flex; align-items: center; gap: 8px; padding: 14px 10px 14px 12px; background: var(--c); color: var(--c-ink); }
+.ch-head { display: flex; align-items: center; gap: 8px; padding: 14px 10px 14px 12px; background: var(--c); color: var(--c-ink); flex: none; }
 .ch-head > div:nth-child(2) { display: flex; flex-direction: column; flex: 1; min-width: 0; line-height: 1.1; }
 .ch-head b { font-size: 19px; font-weight: 800; font-stretch: 62%; text-transform: uppercase; letter-spacing: .03em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ch-head .avatar { background: var(--c-ink); color: var(--c); }
@@ -32,6 +32,10 @@
   background: var(--paper); text-align: left; position: relative;
 }
 .ch:active { transform: scale(.97); }
+.ch-item { flex: none; display: flex; align-items: stretch; gap: 6px; }
+.ch-item .ch { flex: 1; min-width: 0; }
+.ch-item .ch-assign { width: 40px; background: rgb(var(--c-rgb) / .10); border-radius: 14px; border-color: transparent; color: var(--ink-2); }
+.ch-item .ch-assign:active { background: rgb(var(--c-rgb) / .22); }
 .ch-emoji {
   position: relative; width: 54px; height: 54px; border-radius: 14px; flex: none;
   display: grid; place-items: center; font-size: 30px;
@@ -64,8 +68,51 @@
 .ch-week .label { font-size: 12px; margin-bottom: 6px; }
 .ch-week-row { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; }
 .ch-week-row span { display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 12px; font-weight: 800; color: var(--mute); }
-.ch-week-row i { width: 20px; height: 20px; border-radius: 6px; box-shadow: inset 0 0 0 2px var(--line); }
+.ch-week-row i { width: 20px; height: 20px; border-radius: 6px; box-shadow: inset 0 0 0 2px var(--line); display: grid; place-items: center; font-style: normal; font-size: 11px; line-height: 1; color: var(--c-ink); }
 .ch-week-row .is-hit i { background: var(--c); box-shadow: none; }
 .ch-week-row .is-today i { box-shadow: inset 0 0 0 3px var(--ink); }
 .ch-week-row .is-today { color: var(--ink); }
 .ch-week-row .is-future i { opacity: .4; }
+
+/* Live states and assignment sheets */
+.tasks--live .ch-lanes.is-many .ch-lane { min-height: 0; }
+/* With six people plus Take turns and Anyone, keep four chores visible without a scroll. */
+.ch-lanes.is-many .ch-list { padding: 6px 8px; gap: 3px; }
+.ch-lanes.is-many .ch-item { gap: 4px; }
+.ch-lanes.is-many .ch-item .ch { min-height: 52px; padding: 3px 6px; gap: 7px; border-radius: 12px; }
+.ch-lanes.is-many .ch-emoji { width: 42px; height: 42px; font-size: 23px; border-radius: 12px; }
+.ch-lanes.is-many .ch-check { border-radius: 12px; }
+.ch-lanes.is-many .ch-check svg { width: 24px; height: 24px; }
+.ch-lanes.is-many .ch-text b { font-size: 15.5px; line-height: 1.08; }
+.ch-lanes.is-many .ch-text small { font-size: 12px; gap: 3px; }
+.ch-lanes.is-many .ch-text small .i { width: 12px; height: 12px; }
+.ch-lanes.is-many .ch-item .ch-assign { width: 34px; height: 44px; border-radius: 12px; align-self: center; }
+.ch-lanes.is-many .ch-item .ch-assign .i { width: 18px; height: 18px; }
+.ch-lanes.is-many .ch-alldone { font-size: 28px; padding: 2px 0; }
+.t-state {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 10px;
+  text-align: center; color: var(--mute); padding: 24px;
+}
+.t-state-ic { width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; background: var(--card); color: var(--ink-2); }
+.t-state b { font-size: 38px; color: var(--ink); font-weight: 400; }
+.t-state span { font-size: 19px; max-width: 520px; line-height: 1.35; }
+.t-state .btn { margin-top: 10px; }
+
+.cs-assign-sheet .sheet-p { margin-bottom: 16px; }
+.cs-assign-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.cs-assign-sheet .cs-assign-btn {
+  display: flex; flex-direction: row; align-items: center; justify-content: flex-start;
+  gap: 12px; min-width: 0; min-height: 76px; padding: 10px 12px;
+  border-radius: 16px; background: var(--paper-2); text-align: left;
+}
+.cs-assign-sheet .cs-assign-btn span:not(.avatar) { font-size: 19px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-assign-sheet .cs-assign-btn.is-on { background: rgb(var(--c-rgb) / .14); box-shadow: inset 0 0 0 3px var(--c); }
+.cs-assign-sheet .cs-assign-hint { margin: 14px 2px 0; font-size: 14px; line-height: 1.35; color: var(--mute); }
+.cs-skip {
+  display: block; width: 100%; min-height: 58px; margin-top: 14px;
+  border-radius: 16px; background: var(--paper-2);
+  font-size: 17px; font-weight: 700; color: var(--ink-2);
+}
+.cs-skip:active { background: var(--line); }
+.cs-who-sheet .label { font-size: 16px; }

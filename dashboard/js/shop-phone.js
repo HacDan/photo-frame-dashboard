@@ -1,7 +1,7 @@
 // Phone shopping list. Uses the same /api/shopping list as the frame and listens to the
 // live stream so a change on one phone shows on the frame and the other phones.
 import {
-  AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, escapeHTML as esc, groupByArea, MAX_QTY, mergeShopping,
+  AREAS, DEFAULT_STORE, catalogEntry, catalogMatches, categorize, createShoppingClient, escapeHTML as esc, groupByArea, MAX_QTY, mergeShopping,
   shoppingError, sortActive, sortChecked, stepQty, USUALS
 } from './shopping-shared.js';
 
@@ -28,6 +28,7 @@ import {
   var el = {
     live: document.getElementById('spLive'),
     liveText: document.getElementById('spLiveText'),
+    stores: document.getElementById('spStores'),
     form: document.getElementById('spAdd'),
     input: document.getElementById('spInput'),
     addBtn: document.getElementById('spAddBtn'),
@@ -50,6 +51,7 @@ import {
     orderDlg: document.getElementById('spOrderDlg'),
     orderList: document.getElementById('spOrderList'),
     orderReset: document.getElementById('spOrderReset'),
+    orderStore: document.getElementById('spOrderStore'),
     orderError: document.getElementById('spOrderError'),
     orderClose: document.getElementById('spOrderClose'),
     orderCancel: document.getElementById('spOrderCancel'),
@@ -57,8 +59,8 @@ import {
   };
 
   var S = {
-    items: [], updated: null, areas: AREAS.slice(), defaultAreas: AREAS.slice(), doneOpen: false, query: '',
-    busy: {}, qtyBusy: {}, flashId: '', flashScroll: true,
+    items: [], updated: null, stores: [], store: DEFAULT_STORE, doneOpen: false, query: '',
+    busy: {}, qtyBusy: {}, moving: {}, flashId: '', flashScroll: true,
     loading: false, again: false,
     loaded: false, loadFailed: false, loadError: 0,
     stream: null, adding: false
@@ -112,11 +114,19 @@ import {
     return null;
   }
 
+  function currentStore() {
+    for (var i = 0; i < S.stores.length; i++) if (S.stores[i].id === S.store) return S.stores[i];
+    if (S.stores.length) return S.stores[0];
+    return { id: DEFAULT_STORE, name: 'Grocery', place: '', areas: AREAS.slice(), defaultAreas: AREAS.slice() };
+  }
+  function storeId() { return currentStore().id; }
+  function inStore(g) { return (g.store || DEFAULT_STORE) === storeId(); }
+
   function activeByName(name) {
     var key = String(name || '').toLowerCase();
     for (var i = 0; i < S.items.length; i++) {
       var g = S.items[i];
-      if (!g.done && g.name.toLowerCase() === key) return g;
+      if (!g.done && inStore(g) && g.name.toLowerCase() === key) return g;
     }
     return null;
   }
@@ -176,7 +186,7 @@ import {
     } else {
       html = USUALS.map(usualTileHTML).join('');
     }
-    var key = mode + '|' + q + '|' + html;
+    var key = storeId() + '|' + mode + '|' + q + '|' + html;
     if (key === lastQuick) return;
     lastQuick = key;
     var focused = focusedQuickAdd();
@@ -193,13 +203,23 @@ import {
     if (focused) restoreQuickFocus(focused);
   }
 
+  function otherStore(g) {
+    var cur = g.store || DEFAULT_STORE;
+    for (var i = 0; i < S.stores.length; i++) if (S.stores[i].id !== cur) return S.stores[i];
+    return null;
+  }
+
   function rowHTML(g) {
     var busy = !!S.busy[g.id];
     var qtyBusy = !!S.qtyBusy[g.id];
-    return '<li class="sp-row' + (busy || qtyBusy ? ' is-busy' : '') + (S.flashId === g.id ? ' is-flash' : '') + '" data-id="' + esc(g.id) + '">' +
+    var moving = !!S.moving[g.id];
+    var target = otherStore(g);
+    return '<li class="sp-row' + (busy || qtyBusy || moving ? ' is-busy' : '') + (S.flashId === g.id ? ' is-flash' : '') + '" data-id="' + esc(g.id) + '">' +
       '<button type="button" class="sp-check" data-check="' + esc(g.id) + '" aria-label="Mark ' + esc(g.name) + ' as got"' + (busy ? ' disabled' : '') + '>' +
         '<span class="sp-box">' + CHECK + '</span></button>' +
-      '<span class="sp-name"><b>' + esc(g.name) + '</b></span>' +
+      '<span class="sp-name"><b>' + esc(g.name) + '</b>' +
+        (target ? '<button type="button" class="sp-move" data-move-store="' + esc(g.id) + '" data-store="' + esc(target.id) + '" aria-label="Move ' + esc(g.name) + ' to ' + esc(target.name) + '"' + (moving ? ' disabled' : '') + '>→ ' + esc(target.name) + '</button>' : '') +
+      '</span>' +
       '<div class="sp-qty">' +
         '<button type="button" data-qty="-1" data-id="' + esc(g.id) + '" aria-label="Less ' + esc(g.name) + '"' + (g.qty <= 1 || qtyBusy ? ' disabled' : '') + '>−</button>' +
         '<span class="sp-num">' + g.qty + '</span>' +
@@ -219,16 +239,35 @@ import {
       '<ul class="sp-area-list">' + group.items.map(rowHTML).join('') + '</ul></li>';
   }
 
+  function paintStores() {
+    if (!el.stores) return;
+    if (!S.loaded || !S.stores.length) {
+      el.stores.hidden = true;
+      el.stores.innerHTML = '';
+      return;
+    }
+    var active = storeId();
+    el.stores.hidden = false;
+    el.stores.innerHTML = S.stores.map(function (st) {
+      var n = S.items.filter(function (g) { return !g.done && (g.store || DEFAULT_STORE) === st.id; }).length;
+      return '<button type="button" class="sp-store-tab' + (active === st.id ? ' is-on' : '') + '" data-store="' + esc(st.id) + '" aria-pressed="' + (active === st.id ? 'true' : 'false') + '">' +
+        '<span class="sp-store-name">' + esc(st.name) + (st.place ? '<small>' + esc(st.place) + '</small>' : '') + '</span>' +
+        '<span class="sp-num">' + n + '</span></button>';
+    }).join('');
+    el.input.placeholder = 'Add an item to ' + currentStore().name + '…';
+  }
+
   function paint() {
-    var active = sortActive(S.items);
-    var checked = sortChecked(S.items);
+    var active = sortActive(S.items.filter(inStore));
+    var checked = sortChecked(S.items.filter(inStore));
     var flash = S.flashId;
     S.flashId = '';
 
     el.count.textContent = S.loaded ? active.length : '–';
-    el.list.innerHTML = S.loaded ? groupByArea(active, S.areas).map(areaHTML).join('') : '';
+    el.list.innerHTML = S.loaded ? groupByArea(active, currentStore().areas).map(areaHTML).join('') : '';
     el.empty.hidden = !(S.loaded && active.length === 0);
     paintState();
+    paintStores();
 
     el.doneWrap.hidden = checked.length === 0;
     el.doneCount.textContent = checked.length;
@@ -281,8 +320,8 @@ import {
     return (Array.isArray(list) && list.length ? list : AREAS).filter(function (a) { return a !== 'Other'; });
   }
   function sameAreas(a, b) { return a.join('|') === b.join('|'); }
-  function currentOrderAreas() { return movableAreas(S.areas); }
-  function defaultOrderAreas() { return movableAreas(S.defaultAreas); }
+  function currentOrderAreas() { return movableAreas(currentStore().areas); }
+  function defaultOrderAreas() { return movableAreas(currentStore().defaultAreas); }
 
   function drawOrder() {
     if (!el.orderList) return;
@@ -315,6 +354,10 @@ import {
     orderDefault = defaultOrderAreas().slice();
     orderBusy = false;
     setOrderError('');
+    if (el.orderStore) {
+      var st = currentStore();
+      el.orderStore.textContent = st.name + (st.place ? ' · ' + st.place : '');
+    }
     drawOrder();
     if (el.orderDlg.showModal) el.orderDlg.showModal();
     else el.orderDlg.setAttribute('open', '');
@@ -347,14 +390,15 @@ import {
 
   function saveOrder() {
     if (orderBusy || sameAreas(orderDraft, currentOrderAreas())) return;
+    var store = currentStore();
     orderBusy = true;
     setOrderError('');
     drawOrder();
-    client.setAreas(orderDraft.slice()).then(function () {
+    client.setAreas(orderDraft.slice(), store.id).then(function () {
       orderBusy = false;
       closeOrder();
       paint();
-      showToast('Store order saved', null, null, 2600);
+      showToast(store.name + ' store order saved', null, null, 2600);
     }).catch(function (error) {
       orderBusy = false;
       drawOrder();
@@ -363,20 +407,19 @@ import {
   }
 
   function apply(data) {
-    var next = mergeShopping({ items: S.items, updated: S.updated, areas: S.areas, defaultAreas: S.defaultAreas }, data);
+    var next = mergeShopping({ items: S.items, updated: S.updated, stores: S.stores }, data);
     if (!next) return false;
-    // The server changes the time on every real change. Same time and same area order
+    // The server changes the time on every real change. Same time and same stores
     // means the same list.
-    var areasChanged = S.areas.join('|') !== next.areas.join('|');
-    var defaultsChanged = S.defaultAreas.join('|') !== next.defaultAreas.join('|');
-    if (S.loaded && next.updated === S.updated && !areasChanged && !defaultsChanged) return false;
+    var storesChanged = JSON.stringify(S.stores) !== JSON.stringify(next.stores);
+    if (S.loaded && next.updated === S.updated && !storesChanged) return false;
     S.loaded = true;
     S.loadFailed = false;
     S.loadError = 0;
     S.items = next.items;
     S.updated = next.updated;
-    S.areas = next.areas;
-    S.defaultAreas = next.defaultAreas;
+    S.stores = next.stores;
+    if (!S.stores.some(function (st) { return st.id === S.store; })) S.store = S.stores.length ? S.stores[0].id : DEFAULT_STORE;
     if (el.orderOpen) el.orderOpen.disabled = false;
     paint();
     return true;
@@ -418,16 +461,18 @@ import {
       paintQuick();
       el.input.blur();
     }
-    client.add(name).then(function (data) {
+    var store = currentStore();
+    client.add(name, store.id).then(function (data) {
       var item = data.item;
       if (item) {
         S.flashId = item.id;
         S.flashScroll = !!fromForm;
       }
       paint();
+      var to = store.id === DEFAULT_STORE ? '' : ' to ' + store.name;
       var msg = item && item.qty > 1
-        ? item.name + ' is already on the list (×' + item.qty + ')'
-        : 'Added ' + (item ? item.name : name);
+        ? item.name + ' is already on the ' + store.name + ' list (×' + item.qty + ')'
+        : 'Added ' + (item ? item.name : name) + to;
       showToast(msg, null, null, 2600);
     }).catch(function (error) {
       if (fromForm) {
@@ -487,6 +532,33 @@ import {
     });
   }
 
+  function moveStore(id, targetId) {
+    var g = byId(id);
+    if (!g || S.moving[id]) return;
+    var from = g.store || DEFAULT_STORE;
+    if (from === targetId) return;
+    var target = null;
+    for (var i = 0; i < S.stores.length; i++) if (S.stores[i].id === targetId) target = S.stores[i];
+    if (!target) return;
+    var name = g.name;
+    S.moving[id] = true;
+    paint();
+    client.setStore(id, targetId).then(function () {
+      delete S.moving[id];
+      paint();
+      showToast('Moved ' + name + ' to ' + target.name, 'Undo', function () {
+        client.setStore(id, from).then(function () {
+          paint();
+          showToast('Moved ' + name + ' back', null, null, 2200);
+        }).catch(showError);
+      }, 5000);
+    }).catch(function (error) {
+      delete S.moving[id];
+      paint();
+      showError(error);
+    });
+  }
+
   function changeQty(id, delta) {
     var g = byId(id);
     if (!g || S.qtyBusy[id]) return;
@@ -510,14 +582,15 @@ import {
   }
 
   function clearDone() {
-    var checked = S.items.filter(function (g) { return g.done; });
+    var checked = S.items.filter(function (g) { return g.done && inStore(g); });
     if (!checked.length) return;
-    client.clearDone().then(function (data) {
+    var store = currentStore();
+    client.clearDone(store.id).then(function (data) {
       var cleared = Array.isArray(data.cleared) ? data.cleared : [];
       S.doneOpen = false;
       paint();
       if (!cleared.length) return;
-      showToast('Cleared ' + cleared.length + ' item' + (cleared.length === 1 ? '' : 's'), 'Undo', function () {
+      showToast('Cleared ' + cleared.length + ' item' + (cleared.length === 1 ? '' : 's') + (store.id === DEFAULT_STORE ? '' : ' from ' + store.name), 'Undo', function () {
         client.restore(cleared).then(function () {
           paint();
           showToast('Items restored', null, null, 2200);
@@ -529,6 +602,8 @@ import {
   function onListClick(e) {
     var t = e.target.closest('[data-check]');
     if (t) { checkOff(t.getAttribute('data-check')); return; }
+    t = e.target.closest('[data-move-store]');
+    if (t) { moveStore(t.getAttribute('data-move-store'), t.getAttribute('data-store')); return; }
     t = e.target.closest('[data-qty]');
     if (t) { changeQty(t.getAttribute('data-id'), Number(t.getAttribute('data-qty'))); return; }
     t = e.target.closest('[data-revive]');
@@ -566,6 +641,15 @@ import {
   el.input.addEventListener('input', function () {
     S.query = el.input.value;
     paintQuick();
+  });
+  if (el.stores) el.stores.addEventListener('click', function (event) {
+    var btn = event.target.closest('[data-store]');
+    if (!btn) return;
+    var id = btn.getAttribute('data-store');
+    if (!S.stores.some(function (st) { return st.id === id; }) || S.store === id) return;
+    S.store = id;
+    S.doneOpen = false;
+    paint();
   });
   el.suggest.addEventListener('click', onQuickClick);
   el.usualsGrid.addEventListener('click', onQuickClick);

@@ -1,5 +1,5 @@
 // Home / Today: the glanceable overview. Never scrolls.
-import { newestOpen } from '../shopping-shared.js';
+import { DEFAULT_STORE, newestOpen } from '../shopping-shared.js';
 
 (function () {
   'use strict';
@@ -179,11 +179,11 @@ import { newestOpen } from '../shopping-shared.js';
   }
   App.ring = ring;
 
-  // Live pages show the Home Assistant chore list from input_text.chores.
+  // Live pages show the live chore list with who has done each chore.
   // Demo mode keeps the routine rings.
   function chores() {
     if (D.live) {
-      var c = D.todayChores;
+      var c = D.liveChores;
       if (!c || c.available === false) {
         return '<div class="label">Chores</div><div class="h-chores-empty">Chores unavailable</div>';
       }
@@ -191,8 +191,11 @@ import { newestOpen } from '../shopping-shared.js';
       if (!items.length) {
         return '<div class="label">Chores</div><div class="h-chores-empty">No chores listed</div>';
       }
-      return '<div class="label">Chores · ' + items.length + '</div><ul class="h-chores-list' + (items.length > 4 ? ' is-many' : '') + '">' +
-        items.map(function (item) { return '<li><i></i><span>' + App.esc(item) + '</span></li>'; }).join('') + '</ul>';
+      var done = items.filter(function (item) { return item.done; }).length;
+      return '<div class="label">Chores · ' + done + '/' + items.length + ' done</div><ul class="h-chores-list' + (items.length > 4 ? ' is-many' : '') + '">' +
+        items.map(function (item) {
+          return '<li' + (item.done ? ' class="is-done"' : '') + '><i></i><span>' + App.esc(item.name || '') + '</span></li>';
+        }).join('') + '</ul>';
     }
     var r = App.currentRoutine();
     var who = D.people.map(function (p) { return p.id; }).concat(['any']);
@@ -222,14 +225,33 @@ import { newestOpen } from '../shopping-shared.js';
     var list = live
       ? (D.shopping && Array.isArray(D.shopping.items) ? D.shopping.items : [])
       : D.groceries;
+    if (live) {
+      var open = list.filter(function (g) { return !g.done; });
+      var recentLive = newestOpen(list, 2);
+      var stores = D.shopping && Array.isArray(D.shopping.stores) && D.shopping.stores.length ? D.shopping.stores : [];
+      var storeLine = stores.length
+        ? '<div class="h-shop-stores">' + stores.map(function (st) {
+            var n = open.filter(function (g) { return (g.store || DEFAULT_STORE) === st.id; }).length;
+            return '<span class="h-shop-store"><i>' + App.esc(st.name) + '</i><b class="num">' + n + '</b></span>';
+          }).join('') + '</div>'
+        : '<div class="h-stat"><span class="num">' + open.length + '</span><small>item' + (open.length === 1 ? '' : 's') + ' to get</small></div>';
+      var recentHTML = recentLive.length
+        ? '<ul class="h-recent h-recent--live">' + recentLive.map(function (g) {
+            var sid = g.store || DEFAULT_STORE;
+            var st = stores.filter(function (s) { return s.id === sid; })[0];
+            return '<li><span class="h-recent-n">' + App.esc(g.name) + (g.qty > 1 ? ' ×' + g.qty : '') + '</span>' +
+              (st && stores.length > 1 ? '<em>' + App.esc(st.name) + '</em>' : '') + '</li>';
+          }).join('') + '</ul>'
+        : '<div class="h-shop-empty">List is empty</div>';
+      return '<div class="label">Shopping' + (!D.shopping ? ' <span class="live-demo">Off</span>' : '') + '</div>' + storeLine + recentHTML;
+    }
     var openCount = list.filter(function (g) { return !g.done; }).length;
     var recent = newestOpen(list, 2);
-    var label = 'Shopping' + (live && !D.shopping ? ' <span class="live-demo">Off</span>' : '');
-    return '<div class="label">' + label + '</div>' +
+    return '<div class="label">Shopping</div>' +
       '<div class="h-stat"><span class="num">' + openCount + '</span><small>item' + (openCount === 1 ? '' : 's') + ' to get</small></div>' +
       (recent.length ? '<ul class="h-recent">' + recent.map(function (g) {
-        return '<li><i></i>' + App.esc(g.name) + (live && g.qty > 1 ? ' ×' + g.qty : '') + '</li>';
-      }).join('') + '</ul>' : (live ? '<div class="h-shop-empty">List is empty</div>' : ''));
+        return '<li><i></i>' + App.esc(g.name) + '</li>';
+      }).join('') + '</ul>' : '');
   }
 
   function status() {
@@ -353,7 +375,7 @@ import { newestOpen } from '../shopping-shared.js';
     var choresEl = el.querySelector('.h-chores');
     if (choresEl) {
       choresEl.innerHTML = chores();
-      choresEl.disabled = !!D.live;
+      choresEl.disabled = false;
     }
     el.querySelector('.h-dinner').innerHTML = dinner();
     el.querySelector('.h-shop').innerHTML = shopping();

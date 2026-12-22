@@ -2,6 +2,7 @@
 // The data-service page waits for the first snapshot, so the frame never shows the demo family.
 // The static public demo has no data service and keeps its demo data.
 import { mergeShopping } from './shopping-shared.js';
+import { applyChores } from './chores-shared.js';
 
 (function () {
   'use strict';
@@ -85,7 +86,11 @@ import { mergeShopping } from './shopping-shared.js';
       D.mediaPlayers = Array.isArray(snapshot.mediaPlayers) ? snapshot.mediaPlayers : [];
       D.mediaPlayersLive = true;
     }
-    if (snapshot.chores !== undefined) D.todayChores = snapshot.chores || null;
+    if (snapshot.chores !== undefined) {
+      var nextChores = snapshot.chores === null ? null : applyChores(D.liveChores, snapshot.chores);
+      if (nextChores) D.liveChores = nextChores;
+      else if (snapshot.chores === null) D.liveChores = null;
+    }
     if (snapshot.shopping !== undefined) {
       var shop = mergeShopping(D.shopping, snapshot.shopping);
       if (shop) D.shopping = shop;
@@ -197,7 +202,7 @@ import { mergeShopping } from './shopping-shared.js';
     D.media = null;
     D.mediaPlayers = [];
     D.mediaPlayersLive = false;
-    D.todayChores = null;
+    D.liveChores = null;
     D.shopping = null;
     D.dinner = null;
     D.music = null;
@@ -406,6 +411,18 @@ import { mergeShopping } from './shopping-shared.js';
           App.emit('data');
           if (App.mode === 'day' && App.current) App.rerender();
         }
+      } else schedule(0);
+      return;
+    }
+    if (name === 'chores') {
+      // A chore changed on another screen or in Home Assistant. Apply it at once.
+      if (msg && Array.isArray(msg.items)) {
+        var nextChores = applyChores(D.liveChores, msg);
+        if (nextChores) {
+          D.liveChores = nextChores;
+          App.emit('data');
+          if (App.mode === 'day' && App.current) App.rerender();
+        } else schedule(0);
       } else schedule(0);
       return;
     }

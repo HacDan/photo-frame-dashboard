@@ -1,7 +1,9 @@
 // Shared shopping-list helpers for the frame and the phone page.
 // The server owns the list. Every screen reads and changes it through /api/shopping.
 import { AREAS, normalizeAreas } from '../server/shopping-areas.mjs';
-export { AREAS, normalizeAreas };
+import { STORES, DEFAULT_STORE } from '../server/shopping-stores.mjs';
+import { createJsonClient } from './api-client.js';
+export { AREAS, normalizeAreas, STORES, DEFAULT_STORE };
 
 export var MAX_QTY = 99;
 
@@ -84,22 +86,46 @@ export function shoppingError(error, where) {
   return 'Could not reach the list. Check your connection and try again.';
 }
 
+function normalizeStoreView(store) {
+  if (!store || typeof store !== 'object') return null;
+  var id = String(store.id || '');
+  if (!id) return null;
+  var areas = normalizeAreas(store.areas);
+  var defaults = Array.isArray(store.defaultAreas) && store.defaultAreas.length ? store.defaultAreas : store.areas;
+  return {
+    id: id,
+    name: String(store.name || id),
+    place: String(store.place || ''),
+    areas: areas,
+    defaultAreas: normalizeAreas(defaults || areas)
+  };
+}
+
+function fallbackStores() {
+  return STORES.map(function (store) {
+    return { id: store.id, name: store.name, place: store.place || '', areas: normalizeAreas(AREAS), defaultAreas: normalizeAreas(AREAS) };
+  });
+}
+
+function normalizeStores(list) {
+  var out = [];
+  (Array.isArray(list) ? list : []).forEach(function (store) {
+    var view = normalizeStoreView(store);
+    if (view && !out.some(function (x) { return x.id === view.id; })) out.push(view);
+  });
+  return out.length ? out : fallbackStores();
+}
+
 // Keep the newest copy of the list. A slow read can arrive after a newer change,
 // and the server's ISO time sorts as text.
 export function mergeShopping(current, incoming) {
   if (!incoming || !Array.isArray(incoming.items)) return null;
   var updated = incoming.updated || null;
   if (current && current.updated && (!updated || updated < current.updated)) return null;
-  var areas = Array.isArray(incoming.areas) && incoming.areas.length ? incoming.areas : (current && current.areas);
-  var defaults = Array.isArray(incoming.defaultAreas) && incoming.defaultAreas.length
-    ? incoming.defaultAreas
-    : (current && current.defaultAreas);
-  return {
-    items: incoming.items,
-    updated: updated,
-    areas: normalizeAreas(areas),
-    defaultAreas: normalizeAreas(defaults || areas)
-  };
+  var stores = Array.isArray(incoming.stores) && incoming.stores.length
+    ? normalizeStores(incoming.stores)
+    : normalizeStores(current && current.stores);
+  return { items: incoming.items, updated: updated, stores: stores };
 }
 
 function byAdded(a, b) { return (b.addedAt || 0) - (a.addedAt || 0); }
@@ -122,48 +148,16 @@ export function newestOpen(items, count) {
 }
 
 export function createShoppingClient(headersFor, onData) {
-  var chain = Promise.resolve();
-
-  function request(method, body) {
-    var opts = {
-      method: method,
-      cache: 'no-store',
-      headers: headersFor(body ? { 'Content-Type': 'application/json' } : {})
-    };
-    if (body) opts.body = JSON.stringify(body);
-    return fetch('/api/shopping', opts).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        if (!res.ok) {
-          var error = new Error((data && data.error) || 'Could not reach the list.');
-          error.status = res.status;
-          throw error;
-        }
-        return data;
-      });
-    });
-  }
-
-  // Send changes one at a time, in order, so fast taps do not race each other.
-  function mutate(body) {
-    var run = function () {
-      return request('POST', body).then(function (data) {
-        if (onData) onData(data);
-        return data;
-      });
-    };
-    var next = chain.then(run, run);
-    chain = next.catch(function () {});
-    return next;
-  }
-
+  var client = createJsonClient('/api/shopping', headersFor, onData);
   return {
-    read: function () { return request('GET'); },
-    add: function (name) { return mutate({ action: 'add', name: name }); },
-    setDone: function (id, done) { return mutate({ action: 'set', id: id, done: done }); },
+    read: client.read,
+    add: function (name, store) { return client.mutate({ action: 'add', name: name, store: store || DEFAULT_STORE }); },
+    setDone: function (id, done) { return client.mutate({ action: 'set', id: id, done: done }); },
     // Send the step, not the total, so two phones pressing + both count.
-    changeQty: function (id, delta) { return mutate({ action: 'set', id: id, delta: delta }); },
-    clearDone: function () { return mutate({ action: 'clearDone' }); },
-    restore: function (items) { return mutate({ action: 'restore', items: items }); },
-    setAreas: function (areas) { return mutate({ action: 'setAreas', areas: areas }); }
+    changeQty: function (id, delta) { return client.mutate({ action: 'set', id: id, delta: delta }); },
+    clearDone: function (store) { return client.mutate({ action: 'clearDone', store: store || undefined }); },
+    restore: function (items) { return client.mutate({ action: 'restore', items: items }); },
+    setAreas: function (areas, store) { return client.mutate({ action: 'setAreas', areas: areas, store: store || DEFAULT_STORE }); },
+    setStore: function (id, store) { return client.mutate({ action: 'setStore', id: id, store: store }); }
   };
 }

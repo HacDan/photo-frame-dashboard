@@ -44,6 +44,24 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--ink); outli
 .sp-live.is-live i { background: var(--ok); }
 .sp-live.is-off i { background: var(--alert); }
 
+.sp-stores {
+  display: flex; gap: 8px; margin: 0 0 12px;
+  padding: 4px; border-radius: 18px; background: var(--paper-2);
+}
+.sp-stores[hidden] { display: none; }
+.sp-store-tab {
+  flex: 1; min-height: 52px; padding: 5px 14px; border-radius: 14px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  text-align: left; color: var(--ink-2);
+}
+.sp-store-tab.is-on { background: var(--ink); color: var(--paper); }
+.sp-store-name { display: flex; flex-direction: column; line-height: 1.05; font-size: 16px; font-weight: 800; }
+.sp-store-name small {
+  margin-top: 2px; font-size: 10px; font-weight: 800;
+  letter-spacing: .08em; text-transform: uppercase; opacity: .72;
+}
+.sp-store-tab .sp-num { font-size: 18px; opacity: .75; }
+
 .sp-add-wrap { position: sticky; top: 8px; z-index: 6; }
 .sp-add {
   display: flex; align-items: stretch; gap: 8px;
@@ -165,6 +183,13 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--ink); outli
 .sp-box svg { display: block; }
 .sp-name { flex: 1; min-width: 0; padding: 0 4px; }
 .sp-name b { display: block; font-size: 20px; line-height: 1.15; font-weight: 700; overflow-wrap: anywhere; }
+.sp-move {
+  display: inline-flex; align-items: center; margin-top: 3px; padding: 4px 8px;
+  border-radius: 999px; background: var(--paper-2); color: var(--ink-2);
+  font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase;
+}
+.sp-move:active { background: var(--line); }
+.sp-move:disabled { opacity: .4; }
 .sp-qty { flex: none; display: flex; align-items: center; background: var(--paper-2); border-radius: 999px; }
 .sp-qty button { width: 44px; height: 44px; border-radius: 50%; font-size: 24px; line-height: 1; font-weight: 700; text-align: center; }
 .sp-qty button:active { background: var(--line); }
@@ -223,6 +248,11 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--ink); outli
 .sp-order-head, .sp-order-hint, .sp-order-reset, .sp-order-actions { flex: none; }
 .sp-order-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .sp-order-head h2 { margin: 4px 0 0; font-family: var(--serif); font-weight: 400; font-size: 38px; line-height: .95; letter-spacing: -.01em; }
+.sp-order-for {
+  margin-top: 4px; font-size: 12px; font-weight: 800;
+  letter-spacing: .08em; text-transform: uppercase; color: var(--mute);
+}
+.sp-order-for:empty { display: none; }
 .sp-order-x {
   width: 44px; height: 44px; flex: none; border-radius: 50%;
   display: grid; place-items: center; background: var(--paper-2);

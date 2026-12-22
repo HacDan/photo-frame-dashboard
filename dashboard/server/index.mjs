@@ -10,7 +10,8 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { markServiceHtml } from './html-marker.mjs';
-import { cleanAreas } from './shopping-areas.mjs';
+import { createShopping } from './shopping.mjs';
+import { createChores } from './chores.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DATA_DIR = join(ROOT, '.data');
@@ -393,452 +394,35 @@ try {
   if (error.code !== 'ENOENT') console.warn('[home] Frame history: ' + error.message);
 }
 
-// ---------------------------------------------------------------- shared shopping list
-// The shared list is Home Assistant's built-in Shopping list (todo.shopping_list).
-// Home Assistant stores item names and checked state. This server stores only dashboard
-// extras (quantity and timestamps) in HOMEHQ_STATE_DIR/shopping-qty.json, keyed by the
-// Home Assistant item uid. Screens use /api/shopping. Home Assistant changes arrive
-// through the shopping_list_updated event and polling stays as backup.
-const SHOPPING_ENTITY = 'todo.shopping_list';
-// Store-area order for the frame and phone. A family can reorder the known areas in
-// family.json; missing areas follow in the default order, and Other is always last.
-const SHOPPING_AREA_CONFIG = cleanAreas(family.shopping_areas);
-if (SHOPPING_AREA_CONFIG.ignored.length) {
-  console.warn('[home] Shopping areas: ignored ' + SHOPPING_AREA_CONFIG.ignored.map((name) => JSON.stringify(name)).join(', '));
-}
-// The config file sets the default order. A saved household order in STATE_DIR wins over it.
-const SHOPPING_DEFAULT_AREAS = SHOPPING_AREA_CONFIG.order;
-const SHOPPING_META_FILE = join(STATE_DIR, 'shopping-qty.json');
-const SHOPPING_AREAS_FILE = join(STATE_DIR, 'shopping-areas.json');
-const SHOPPING_MAX_ITEMS = 300;
-const SHOPPING_MAX_QTY = 99;
-const SHOPPING_READ_TTL_MS = 2500;
-const shopping = { items: [], updated: null };
-let shoppingAreas = SHOPPING_DEFAULT_AREAS.slice();
-let shoppingMeta = {};
-let shoppingMetaWrite = Promise.resolve();
-let shoppingQueue = Promise.resolve();
-let shoppingSyncAt = 0;
-let shoppingSyncError = '';
-let shoppingEventTimer = null;
-
-function cleanItemName(value) {
-  return String(value == null ? '' : value)
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 80);
-}
-
-function displayItemName(value) {
-  const name = cleanItemName(value);
-  return name ? name.charAt(0).toUpperCase() + name.slice(1) : '';
-}
-
-function cleanQty(value) {
-  const qty = Number(value);
-  return Number.isFinite(qty) ? Math.min(SHOPPING_MAX_QTY, Math.max(1, Math.round(qty))) : 1;
-}
-
-function cleanTime(value) {
-  const time = Number(value);
-  return Number.isFinite(time) && time > 0 ? time : 0;
-}
-
-function validShoppingMeta(raw) {
-  const out = {};
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  const items = raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items) ? raw.items : {};
-  for (const [id, value] of Object.entries(items)) {
-    if (!/^[A-Za-z0-9._:-]{1,120}$/.test(id) || !value || typeof value !== 'object') continue;
-    const doneAt = cleanTime(value.doneAt);
-    out[id] = {
-      qty: cleanQty(value.qty),
-      addedAt: cleanTime(value.addedAt) || Date.now(),
-      doneAt: doneAt || null,
-    };
-  }
-  return out;
-}
-
-function shoppingItemView(item) {
-  return { id: item.id, name: item.name, qty: item.qty, done: item.done, addedAt: item.addedAt, doneAt: item.doneAt };
-}
-
-function shoppingView() {
-  return {
-    items: shopping.items.map(shoppingItemView),
-    updated: shopping.updated,
-    areas: shoppingAreas,
-    defaultAreas: SHOPPING_DEFAULT_AREAS,
-  };
-}
-
-// Quantities are dashboard-only, so they live in a small local sidecar file. Keep the
-// file keyed by the Home Assistant item uid, and prune keys when items leave the list.
-try {
-  shoppingMeta = validShoppingMeta(JSON.parse(await readFile(SHOPPING_META_FILE, 'utf8')));
-} catch (error) {
-  if (error.code !== 'ENOENT') console.warn('[home] Shopping quantities: ' + error.message);
-}
-
-// The household store order is a small sidecar too. Keep the saved order when the list
-// changes or the dashboard restarts; the family.json order stays the default.
-try {
-  const saved = JSON.parse(await readFile(SHOPPING_AREAS_FILE, 'utf8'));
-  const list = Array.isArray(saved) ? saved : (saved && Array.isArray(saved.areas) ? saved.areas : null);
-  if (!list) throw new Error('Expected an areas list.');
-  const cleaned = cleanAreas(list);
-  if (cleaned.ignored.length) {
-    console.warn('[home] Shopping store order: ignored ' + cleaned.ignored.map((name) => JSON.stringify(name)).join(', '));
-  }
-  if (!cleaned.matched) throw new Error('No known store areas.');
-  shoppingAreas = cleaned.order;
-} catch (error) {
-  if (error.code !== 'ENOENT') console.warn('[home] Shopping store order: ' + error.message);
-}
-
-function shoppingMetaKey(meta) {
-  return Object.keys(meta).sort().map((id) => [id, meta[id].qty, meta[id].addedAt, meta[id].doneAt]);
-}
-
-function shoppingItemsKey(items) {
-  return JSON.stringify(items.map((item) => [item.id, item.name, item.qty, item.done, item.addedAt, item.doneAt]));
-}
-
-function saveShoppingMeta() {
-  const text = JSON.stringify({ version: 1, items: shoppingMeta }, null, 2) + '\n';
-  const run = shoppingMetaWrite.catch(() => {}).then(async () => {
-    await mkdir(STATE_DIR, { recursive: true });
-    const tmp = SHOPPING_META_FILE + '.tmp';
-    await writeFile(tmp, text);
-    await rename(tmp, SHOPPING_META_FILE);
-  });
-  shoppingMetaWrite = run.catch(() => {});
-  return run;
-}
-
-async function saveShoppingMetaSafe() {
-  try {
-    await saveShoppingMeta();
-  } catch (error) {
-    console.warn('[home] Shopping quantities: ' + error.message);
-  }
-}
-
-async function writeShoppingAreas(areas) {
-  await mkdir(STATE_DIR, { recursive: true });
-  const tmp = SHOPPING_AREAS_FILE + '.tmp';
-  await writeFile(tmp, JSON.stringify({ version: 1, areas }, null, 2) + '\n');
-  await rename(tmp, SHOPPING_AREAS_FILE);
-}
-
-// Change an item quantity and save it. Put the old value back if the save fails.
-async function saveQtyChange(item, nextQty) {
-  const beforeQty = item.qty;
-  const beforeMeta = shoppingMeta[item.id] ? Object.assign({}, shoppingMeta[item.id]) : null;
-  item.qty = nextQty;
-  shoppingMeta[item.id] = Object.assign({}, beforeMeta || { qty: beforeQty, addedAt: item.addedAt, doneAt: item.doneAt || null }, { qty: nextQty });
-  try {
-    await saveShoppingMeta();
-  } catch (error) {
-    item.qty = beforeQty;
-    if (beforeMeta) shoppingMeta[item.id] = beforeMeta;
-    else delete shoppingMeta[item.id];
-    throw error;
-  }
-}
-
-function missingShoppingItem() {
-  const error = new Error('That item is no longer on the list.');
-  error.status = 404;
-  return error;
-}
-
-function noteShoppingError(error) {
-  const message = error && error.message ? error.message : String(error);
-  if (message !== shoppingSyncError) {
-    shoppingSyncError = message;
-    console.warn('[home] Shopping list: ' + message);
-  }
-}
-
-function nextShoppingStamp() {
-  const last = Date.parse(shopping.updated || '') || 0;
-  return new Date(Math.max(Date.now(), last + 1)).toISOString();
-}
-
-function finishShopping(extra) {
-  shopping.updated = nextShoppingStamp();
-  const view = shoppingView();
-  if (cache.data) cache.data.shopping = view;
-  sendStreamEvent('shopping', view);
-  return Object.assign({}, view, extra || {});
-}
-
-// Run every list change and Home Assistant refresh in order, so two phones cannot
-// overwrite each other's writes and a refresh cannot replace a newer local quantity.
-function changeShopping(body) {
-  const run = shoppingQueue.then(() => applyShopping(body), () => applyShopping(body));
-  shoppingQueue = run.catch(() => {});
-  return run;
-}
-
-function refreshShoppingFromHA(options = {}) {
-  const opts = options || {};
-  const run = shoppingQueue.then(async () => {
-    if (!opts.force && opts.throttleMs && Date.now() - shoppingSyncAt < opts.throttleMs) return false;
-    return syncShoppingLocked(opts);
-  });
-  shoppingQueue = run.catch(() => {});
-  return run;
-}
-
-function queueShoppingRefresh() {
-  if (shoppingEventTimer) clearTimeout(shoppingEventTimer);
-  shoppingEventTimer = setTimeout(() => {
-    shoppingEventTimer = null;
-    refreshShoppingFromHA({ force: true }).catch(noteShoppingError);
-  }, 120);
-  if (shoppingEventTimer.unref) shoppingEventTimer.unref();
-}
+// ---------------------------------------------------------------- shared lists
+// Shopping and chores each own their state, sync and save logic in a module.
+const shopping = await createShopping({
+  stateDir: STATE_DIR,
+  areas: family.shopping_areas,
+  ha,
+  badRequest,
+  onChange(view) {
+    if (cache.data) cache.data.shopping = view;
+    sendStreamEvent('shopping', view);
+  },
+});
+const chores = await createChores({
+  stateDir: STATE_DIR,
+  getEntity: () => validEntity(family.chores_todo, HOME_ENTITY.todo, 'todo.chores'),
+  getTimeZone: () => push.timeZone || (slowCache.data && slowCache.data.timeZone) || 'America/New_York',
+  getPersonIds: () => buildPeople(statesArray()).map((person) => person.id),
+  dayParts,
+  ha,
+  badRequest,
+  onChange(view) {
+    if (cache.data) cache.data.chores = view;
+    sendStreamEvent('chores', view);
+  },
+});
 
 function onHaShoppingEvent() {
   push.lastEventAt = Date.now();
-  queueShoppingRefresh();
-}
-
-async function haTodo(service, data) {
-  try {
-    await ha('/api/services/todo/' + service, {
-      method: 'POST',
-      body: JSON.stringify(Object.assign({ entity_id: SHOPPING_ENTITY }, data || {})),
-    });
-  } catch (error) {
-    throw new Error('Home Assistant did not apply the shopping change: ' + error.message);
-  }
-}
-
-async function fetchHaShoppingItems() {
-  let data;
-  try {
-    data = await ha('/api/services/todo/get_items?return_response', {
-      method: 'POST',
-      body: JSON.stringify({ entity_id: SHOPPING_ENTITY, status: ['needs_action', 'completed'] }),
-    });
-  } catch (error) {
-    throw new Error('Could not read Home Assistant: ' + error.message);
-  }
-  const group = data && data.service_response && data.service_response[SHOPPING_ENTITY];
-  if (!group || !Array.isArray(group.items)) {
-    throw new Error(SHOPPING_ENTITY + ' was not found in Home Assistant. Add the Shopping list integration.');
-  }
-  const items = [];
-  const seen = new Set();
-  for (const raw of group.items) {
-    const id = String(raw && raw.uid ? raw.uid : '');
-    const name = cleanItemName(raw && raw.summary);
-    if (!id || !name || seen.has(id)) continue;
-    seen.add(id);
-    items.push({ id, name, done: raw.status === 'completed' });
-    if (items.length >= SHOPPING_MAX_ITEMS) break;
-  }
-  return items;
-}
-
-// Merge Home Assistant names and checked state with local quantities and timestamps.
-function mergeHaShopping(haItems, previousItems, previousMeta, now) {
-  const prevById = new Map((previousItems || []).map((item) => [item.id, item]));
-  const nextMeta = {};
-  const items = haItems.map((haItem) => {
-    const prev = prevById.get(haItem.id);
-    const old = previousMeta[haItem.id];
-    const qty = old ? cleanQty(old.qty) : (prev ? prev.qty : 1);
-    let addedAt = old ? (cleanTime(old.addedAt) || now) : (prev ? prev.addedAt : now);
-    let doneAt = old && cleanTime(old.doneAt) ? cleanTime(old.doneAt) : (prev && prev.done && prev.doneAt ? prev.doneAt : null);
-    if (haItem.done) {
-      if (!doneAt) doneAt = now;
-    } else {
-      doneAt = null;
-      if (prev && prev.done) addedAt = now;
-    }
-    nextMeta[haItem.id] = { qty, addedAt, doneAt };
-    return { id: haItem.id, name: haItem.name, qty, done: haItem.done, addedAt, doneAt };
-  });
-  return { items, meta: nextMeta };
-}
-
-async function syncShoppingLocked(options = {}) {
-  const haItems = await fetchHaShoppingItems();
-  shoppingSyncAt = Date.now();
-  shoppingSyncError = '';
-  const merged = mergeHaShopping(haItems, shopping.items, shoppingMeta, Date.now());
-  const itemsChanged = shoppingItemsKey(merged.items) !== shoppingItemsKey(shopping.items);
-  const metaChanged = JSON.stringify(shoppingMetaKey(merged.meta)) !== JSON.stringify(shoppingMetaKey(shoppingMeta));
-  shopping.items = merged.items;
-  shoppingMeta = merged.meta;
-  // Save after any real list change. Revived and restored items seed metadata before
-  // this sync, so an item change also needs a save.
-  if (itemsChanged || metaChanged) await saveShoppingMetaSafe();
-  if (!itemsChanged) return false;
-  if (options.announce === false) return true;
-  finishShopping();
-  return true;
-}
-
-async function applyShopping(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Bad shopping request');
-  const action = String(body.action || '');
-  if (!['add', 'set', 'clearDone', 'restore', 'setAreas'].includes(action)) throw badRequest('Unknown shopping action');
-  if (action === 'setAreas') {
-    if (!Array.isArray(body.areas)) throw badRequest('Send the store areas as a list.');
-    const cleaned = cleanAreas(body.areas);
-    if (cleaned.ignored.length) throw badRequest('Unknown store area: ' + cleaned.ignored[0]);
-    if (!cleaned.matched) throw badRequest('Choose at least one store area.');
-    const sameAsDefault = cleaned.order.join('|') === SHOPPING_DEFAULT_AREAS.join('|');
-    try {
-      if (sameAsDefault) await rm(SHOPPING_AREAS_FILE, { force: true });
-      else await writeShoppingAreas(cleaned.order);
-    } catch (error) {
-      console.warn('[home] Shopping store order: ' + error.message);
-      const failed = new Error('Could not save the store order.');
-      failed.status = 500;
-      throw failed;
-    }
-    shoppingAreas = cleaned.order;
-    return finishShopping();
-  }
-  if (action === 'add' && !cleanItemName(body.name)) throw badRequest('Type an item name.');
-  if (action === 'restore' && !Array.isArray(body.items)) throw badRequest('Missing items to restore');
-  const hasQty = body.qty != null;
-  const hasDelta = body.delta != null;
-  if (action === 'set') {
-    if (hasQty && hasDelta) throw badRequest('Bad item amount');
-    if (typeof body.done !== 'boolean' && !hasQty && !hasDelta) throw badRequest('Missing item change');
-    if (hasQty) {
-      const qty = Number(body.qty);
-      if (!Number.isInteger(qty) || qty < 1 || qty > SHOPPING_MAX_QTY) throw badRequest('Bad item amount');
-    }
-    if (hasDelta) {
-      const delta = Number(body.delta);
-      if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > SHOPPING_MAX_QTY) throw badRequest('Bad item amount');
-    }
-  }
-  // Start from the latest Home Assistant list before reading or changing an item.
-  await syncShoppingLocked({ announce: true });
-
-  if (action === 'add') {
-    const typed = cleanItemName(body.name);
-    const key = typed.toLowerCase();
-    let item = shopping.items.find((x) => !x.done && x.name.toLowerCase() === key);
-    if (item) {
-      if (item.qty >= SHOPPING_MAX_QTY) throw badRequest('That item is already at the maximum amount.');
-      await saveQtyChange(item, item.qty + 1);
-      return finishShopping({ item: shoppingItemView(item) });
-    }
-    item = shopping.items.find((x) => x.done && x.name.toLowerCase() === key);
-    if (item) {
-      const beforeMeta = shoppingMeta[item.id];
-      shoppingMeta[item.id] = { qty: 1, addedAt: Date.now(), doneAt: null };
-      let wrote = false;
-      try {
-        await haTodo('update_item', { item: item.id, status: 'needs_action' });
-        wrote = true;
-        await syncShoppingLocked({ announce: false });
-      } catch (error) {
-        if (!wrote) {
-          if (beforeMeta) shoppingMeta[item.id] = beforeMeta;
-          else delete shoppingMeta[item.id];
-        }
-        throw error;
-      }
-      const revived = shopping.items.find((x) => x.id === item.id);
-      return finishShopping({ item: revived ? shoppingItemView(revived) : null });
-    }
-    if (shopping.items.length >= SHOPPING_MAX_ITEMS) throw badRequest('The list is full. Clear checked items first.');
-    const beforeIds = new Set(shopping.items.map((x) => x.id));
-    await haTodo('add_item', { item: displayItemName(typed) });
-    await syncShoppingLocked({ announce: false });
-    const added = shopping.items.find((x) => !beforeIds.has(x.id)) ||
-      shopping.items.find((x) => !x.done && x.name.toLowerCase() === key);
-    return finishShopping({ item: added ? shoppingItemView(added) : null });
-  }
-
-  if (action === 'set') {
-    const item = shopping.items.find((x) => x.id === String(body.id || ''));
-    if (!item) throw missingShoppingItem();
-    let qtyNext = null;
-    if (hasDelta) qtyNext = Math.min(SHOPPING_MAX_QTY, Math.max(1, item.qty + Number(body.delta)));
-    else if (hasQty) qtyNext = Number(body.qty);
-    let changed = false;
-    if (typeof body.done === 'boolean' && item.done !== body.done) {
-      await haTodo('update_item', { item: item.id, status: body.done ? 'completed' : 'needs_action' });
-      await syncShoppingLocked({ announce: false });
-      changed = true;
-    }
-    const current = shopping.items.find((x) => x.id === item.id);
-    if (!current) throw missingShoppingItem();
-    if (qtyNext != null && current.qty !== qtyNext) {
-      await saveQtyChange(current, qtyNext);
-      changed = true;
-    }
-    if (!changed) return Object.assign({}, shoppingView(), { item: shoppingItemView(current) });
-    return finishShopping({ item: shoppingItemView(current) });
-  }
-
-  if (action === 'clearDone') {
-    const gone = shopping.items.filter((x) => x.done);
-    if (!gone.length) return Object.assign({}, shoppingView(), { cleared: [] });
-    const cleared = gone.map(shoppingItemView);
-    await haTodo('remove_completed_items', {});
-    await syncShoppingLocked({ announce: false });
-    return finishShopping({ cleared });
-  }
-
-  if (action === 'restore') {
-    const beforeIds = new Set(shopping.items.map((x) => x.id));
-    let restored = 0;
-    const toAdd = [];
-    for (const raw of body.items.slice(0, SHOPPING_MAX_ITEMS)) {
-      if (!raw || typeof raw !== 'object') continue;
-      const name = cleanItemName(raw.name);
-      if (!name) continue;
-      const key = name.toLowerCase();
-      const qty = cleanQty(raw.qty);
-      const doneAt = cleanTime(raw.doneAt) || Date.now();
-      const addedAt = cleanTime(raw.addedAt) || Date.now();
-      const active = shopping.items.find((x) => !x.done && x.name.toLowerCase() === key);
-      if (active) {
-        await saveQtyChange(active, Math.min(SHOPPING_MAX_QTY, active.qty + qty));
-        restored += 1;
-        continue;
-      }
-      if (shopping.items.length + toAdd.length >= SHOPPING_MAX_ITEMS) break;
-      toAdd.push({ name, qty, addedAt, doneAt });
-    }
-    if (toAdd.length) {
-      for (const entry of toAdd) await haTodo('add_item', { item: entry.name });
-      await syncShoppingLocked({ announce: false });
-      const newItems = shopping.items.filter((x) => !beforeIds.has(x.id));
-      const matched = [];
-      for (const entry of toAdd) {
-        const index = newItems.findIndex((x) => x.name.toLowerCase() === entry.name.toLowerCase());
-        if (index < 0) continue;
-        const item = newItems.splice(index, 1)[0];
-        matched.push({ entry, item });
-      }
-      for (const pair of matched) {
-        await haTodo('update_item', { item: pair.item.id, status: 'completed' });
-        shoppingMeta[pair.item.id] = { qty: pair.entry.qty, addedAt: pair.entry.addedAt, doneAt: pair.entry.doneAt };
-      }
-      if (matched.length) await syncShoppingLocked({ announce: false });
-      restored += matched.length;
-    }
-    if (!restored) return Object.assign({}, shoppingView(), { restored: 0 });
-    return finishShopping({ restored });
-  }
-
-  throw badRequest('Unknown shopping action');
+  shopping.queueRefresh();
 }
 
 function saveFrameStatus(body) {
@@ -912,6 +496,29 @@ function healthBody() {
   };
 }
 
+async function runChangeRequest(req, res, change, options) {
+  if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+    json(res, 415, { error: 'Send a JSON body.' });
+    return;
+  }
+  try {
+    const body = JSON.parse(await readBody(req, 60000));
+    json(res, 200, Object.assign({ ok: true }, await change(body)));
+  } catch (error) {
+    const status = error.status === 400 || error.status === 404 || error.status === 413 || error.status === 500
+      ? error.status
+      : (error instanceof SyntaxError ? 400 : 502);
+    if (status === 500) console.warn('[home] ' + options.log + ': ' + error.message);
+    else if (status >= 500) options.note(error);
+    const message = status === 400 ? (error instanceof SyntaxError ? 'Bad request.' : error.message || 'Bad request.')
+      : status === 404 ? error.message || options.notFound
+      : status === 413 ? 'Request too large.'
+      : status === 500 ? (error.message || options.saveError)
+      : options.haError;
+    json(res, status, { error: message });
+  }
+}
+
 function json(res, status, body, headers = {}) {
   const text = JSON.stringify(body);
   res.writeHead(status, {
@@ -960,6 +567,13 @@ function title(value) {
 
 function firstName(value) {
   return String(value || '').trim().split(/\s+/)[0] || 'Person';
+}
+
+// Readable fallback for a person entry with no name, using the entity object id.
+function fallbackPersonName(entityId) {
+  const objectId = String(entityId || '').split('.')[1] || '';
+  const words = objectId.replace(/[_-]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+  return words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ') || 'Person';
 }
 
 async function ha(path, options = {}) {
@@ -1040,7 +654,7 @@ function buildPeople(states) {
   const used = new Set();
   return configured.map((entry, index) => {
     const state = byId.get(entry.entity_id);
-    const full = (state && state.attributes && state.attributes.friendly_name) || entry.name || 'Person';
+    const full = (state && state.attributes && state.attributes.friendly_name) || entry.name || fallbackPersonName(entry.entity_id);
     const name = entry.name || firstName(full);
     let id = entry.id || slug(name);
     if (used.has(id)) id += '-' + (index + 1);
@@ -1442,24 +1056,6 @@ function buildMediaPlayers(states) {
     view.remoteAvailable = !!remoteState && remoteState.state !== 'unavailable' && remoteState.state !== 'unknown';
     return view;
   });
-}
-
-const TODAY_CHORES_DEFAULT = 'input_text.chores';
-
-function todayChoresConfig() {
-  return validEntity(family.chores_entity, HOME_ENTITY.inputText, TODAY_CHORES_DEFAULT);
-}
-
-function buildTodayChores(states) {
-  const entity = todayChoresConfig();
-  const state = states.find((s) => s.entity_id === entity);
-  if (!state) return { entity_id: entity, available: false, items: [], count: 0 };
-  const raw = String(state.state || '');
-  const available = raw !== 'unavailable' && raw !== 'unknown';
-  const items = available
-    ? raw.split('|').map((item) => item.trim()).filter(Boolean).slice(0, 20).map((item) => item.slice(0, 120))
-    : [];
-  return { entity_id: entity, available, items, count: items.length };
 }
 
 // ---------------------------------------------------------------- music button
@@ -2731,9 +2327,9 @@ function assembleSnapshot(states, slow, events) {
     cameras: buildCameras(states),
     media: buildMedia(states),
     mediaPlayers: buildMediaPlayers(states),
-    chores: buildTodayChores(states),
+    chores: chores.view(),
     dinner: buildDinner(events, timeZone),
-    shopping: shoppingView(),
+    shopping: shopping.view(),
     music: musicView(buildMusic(states, slow.services)),
     photos: slow.photos,
   };
@@ -2746,7 +2342,10 @@ async function buildSnapshot() {
   setShadowStates(states, seq);
   const current = statesArray();
   const events = await ensureCalendarEvents(buildPeople(current), slow.timeZone);
-  await refreshShoppingFromHA({ throttleMs: SHOPPING_READ_TTL_MS }).catch(noteShoppingError);
+  await Promise.all([
+    shopping.refreshRead().catch(shopping.noteError),
+    chores.refreshRead().catch(chores.noteError),
+  ]);
   return assembleSnapshot(statesArray(), slow, events);
 }
 
@@ -2803,7 +2402,7 @@ function watchedSections(entityId) {
       entityId === cfg.frontDoor.doorbell) add('frontDoor');
   if (entityId === cfg.napTimer || entityId === cfg.napScript) add('napTimer');
   if (cfg.routines.some((x) => x.script === entityId)) add('homeRoutines');
-  if (entityId === todayChoresConfig()) add('chores');
+  if (chores.matches(entityId)) add('chores');
   if (entityId === (family.weather_entity || 'weather.home')) add('weather');
   if (allowedMediaIds().includes(entityId) || mediaPlayersConfig().some((x) => x.remote === entityId)) {
     add('media'); add('mediaPlayers');
@@ -2954,6 +2553,7 @@ function onHaStateChanged(entityId, newState) {
     if (!calendarCache.liveBySub.has(entityId)) scheduleCalendarRefresh();
     return;
   }
+  if (chores.matches(entityId)) chores.queueRefresh();
   const sections = watchedSections(entityId);
   if (sections.length) queuePushRefresh(sections);
 }
@@ -3036,7 +2636,8 @@ async function onPushReady(socket) {
   if (push.ws !== socket) return;
   await subscribeCalendars(socket);
   if (push.ws !== socket) return;
-  refreshShoppingFromHA({ force: true }).catch(noteShoppingError);
+  shopping.refresh({ force: true }).catch(shopping.noteError);
+  chores.refresh({ force: true }).catch(chores.noteError);
   if (cache.data) queuePushRefresh(['sync'], 0);
 }
 
@@ -3211,9 +2812,12 @@ function startPushTimers() {
   }, CALENDAR_TTL_MS);
   if (calendarTimer.unref) calendarTimer.unref();
 
-  // Load the list at startup. Screens refresh it on GET and snapshot reads, and push
-  // events refresh it at once when Home Assistant changes.
-  if (HA_TOKEN) refreshShoppingFromHA({ force: true }).catch(noteShoppingError);
+  // Load the lists at startup. Screens refresh them on GET and snapshot reads, and push
+  // events refresh them at once when Home Assistant changes.
+  if (HA_TOKEN) {
+    shopping.refresh({ force: true }).catch(shopping.noteError);
+    chores.refresh({ force: true }).catch(chores.noteError);
+  }
 }
 
 async function serveFile(req, res, pathname) {
@@ -3778,10 +3382,10 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/shopping') {
     if (readOnly) {
       try {
-        await refreshShoppingFromHA({ throttleMs: SHOPPING_READ_TTL_MS });
-        json(res, 200, shoppingView());
+        await shopping.refreshRead();
+        json(res, 200, shopping.view());
       } catch (error) {
-        noteShoppingError(error);
+        shopping.noteError(error);
         json(res, 502, { error: 'Could not load the list from Home Assistant.' });
       }
       return;
@@ -3790,26 +3394,34 @@ const server = createServer(async (req, res) => {
       json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, HEAD, POST' });
       return;
     }
-    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
-      json(res, 415, { error: 'Send a JSON body.' });
+    await runChangeRequest(req, res, (body) => shopping.change(body), {
+      log: 'Shopping list', note: shopping.noteError,
+      notFound: 'Item not found.', saveError: 'Could not save the list.',
+      haError: 'Could not save the list in Home Assistant.',
+    });
+    return;
+  }
+
+  if (pathname === '/api/chores') {
+    if (readOnly) {
+      try {
+        await chores.refreshRead();
+        json(res, 200, chores.view());
+      } catch (error) {
+        chores.noteError(error);
+        json(res, 502, { error: 'Could not load the chores from Home Assistant.' });
+      }
       return;
     }
-    try {
-      const body = JSON.parse(await readBody(req, 60000));
-      json(res, 200, Object.assign({ ok: true }, await changeShopping(body)));
-    } catch (error) {
-      const status = error.status === 400 || error.status === 404 || error.status === 413 || error.status === 500
-        ? error.status
-        : (error instanceof SyntaxError ? 400 : 502);
-      if (status === 500) console.warn('[home] Shopping list: ' + error.message);
-      else if (status >= 500) noteShoppingError(error);
-      const message = status === 400 ? (error instanceof SyntaxError ? 'Bad request.' : error.message || 'Bad request.')
-        : status === 404 ? error.message || 'Item not found.'
-        : status === 413 ? 'Request too large.'
-        : status === 500 ? (error.message || 'Could not save the list.')
-        : 'Could not save the list in Home Assistant.';
-      json(res, status, { error: message });
+    if (method !== 'POST') {
+      json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, HEAD, POST' });
+      return;
     }
+    await runChangeRequest(req, res, (body) => chores.change(body), {
+      log: 'Chores', note: chores.noteError,
+      notFound: 'Chore not found.', saveError: 'Could not save the chores.',
+      haError: 'Could not save the chore in Home Assistant.',
+    });
     return;
   }
 
