@@ -12,7 +12,31 @@
 
 .cameras-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
 .cameras-body.is-many { align-items: flex-start; overflow-y: auto; }
+.cameras-body.is-bento { align-items: stretch; overflow: hidden; }
 .cameras-grid { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+
+/* Seven cameras with a featured one: one screen, no scrolling. */
+.cameras-grid.is-bento {
+  height: 100%;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1.41fr) minmax(0, 1.41fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.cameras-grid.is-bento .cam-tile { height: 100%; min-height: 0; min-width: 0; aspect-ratio: auto; }
+.cameras-grid.is-bento .cam-tile.is-featured { grid-column: span 8; grid-row: span 2; }
+.cameras-grid.is-bento .cam-tile.is-side { grid-column: span 4; }
+.cameras-grid.is-bento .cam-tile.is-small { grid-column: span 3; }
+.cameras-grid.is-bento .cam-tile.is-featured .cam-tile-name {
+  left: 20px; right: 20px; bottom: 18px; font-size: 34px;
+}
+.cameras-grid.is-bento .cam-tile.is-featured .cam-tile-age {
+  top: 16px; right: 16px; padding: 5px 10px; font-size: 13px;
+}
+.cameras-grid.is-bento .cam-tile.is-featured .cam-tile-off svg { width: 56px; height: 56px; }
+.cameras-grid.is-bento .cam-tile.is-small .cam-tile-name {
+  left: 12px; right: 12px; bottom: 10px; font-size: 20px;
+}
+.cameras-grid.is-bento .cam-tile.is-small .cam-tile-age { top: 10px; right: 10px; }
 
 .cam-tile {
   position: relative; aspect-ratio: 16 / 10;

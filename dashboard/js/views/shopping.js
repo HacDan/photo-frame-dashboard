@@ -1,38 +1,39 @@
-// Shopping: categorized list (left) + quick-add with usuals (right).
+// Shopping: shared live list (frame) or demo list, with quick-add and usuals.
+import { catalogEntry, catalogMatches, categorize, createShoppingClient, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
+
 (function () {
   'use strict';
   var D = window.DATA;
-  var V = { el: null, store: 'all', query: '', drawer: false, pending: {}, flash: null };
+  var V = { el: null, store: 'all', query: '', drawer: false, pending: {}, flash: null, qtyBusy: {} };
+  var liveClient = createShoppingClient(function (extra) { return App.apiHeaders(extra || {}); }, function (data) { applyLive(data); });
 
-  function open() { return D.groceries.filter(function (g) { return !g.done && (V.store === 'all' || g.store === V.store); }); }
-  function done() { return D.groceries.filter(function (g) { return g.done && (V.store === 'all' || g.store === V.store); }); }
-  function storeName(id) { return D.stores.filter(function (s) { return s.id === id; })[0].name; }
+  function isLive() { return !!D.live; }
+  function liveList() { return D.shopping && Array.isArray(D.shopping.items) ? D.shopping.items : []; }
+  function allItems() { return isLive() ? liveList() : D.groceries; }
+  function byId(id) { return allItems().filter(function (x) { return x.id === id; })[0]; }
+  function open() { return allItems().filter(function (g) { return !g.done && (isLive() || V.store === 'all' || g.store === V.store); }); }
+  function done() { return allItems().filter(function (g) { return g.done && (isLive() || V.store === 'all' || g.store === V.store); }); }
 
-  function categorize(name) {
-    var n = name.toLowerCase();
-    var hit = D.catalog.filter(function (c) { return c[0].toLowerCase() === n; })[0] ||
-      D.catalog.filter(function (c) { var a = c[0].toLowerCase(); return a.indexOf(n) > -1 || n.indexOf(a) > -1; })[0] ||
-      D.catalog.filter(function (c) { return n.split(/\s+/).some(function (w) { return w.length > 3 && c[0].toLowerCase().indexOf(w) > -1; }); })[0];
-    return hit ? hit[1] : 'Other';
-  }
+  function catOf(g) { return g.cat || categorize(g.name); }
   function find(name, isDone) {
-    return D.groceries.filter(function (g) { return !!g.done === isDone && g.name.toLowerCase() === name.toLowerCase(); })[0];
+    return allItems().filter(function (g) { return !!g.done === isDone && g.name.toLowerCase() === name.toLowerCase(); })[0];
   }
 
   function row(g) {
+    var busy = isLive() && V.qtyBusy[g.id];
     return '<div class="s-row' + (V.pending[g.id] ? ' is-checking' : '') + '" data-id="' + g.id + '">' +
       '<button class="s-hit" data-check="' + g.id + '">' +
       '<span class="s-box">' + App.icon('check', 22) + '</span>' +
       '<span class="s-name"><b>' + App.esc(g.name) + '</b>' + (g.note ? '<small>' + App.esc(g.note) + '</small>' : '') + '</span>' +
-      (V.store === 'all' && g.store === 'costco' ? '<span class="s-store">Costco</span>' : '') +
+      (!isLive() && V.store === 'all' && g.store === 'costco' ? '<span class="s-store">Costco</span>' : '') +
       '</button>' +
-      '<div class="s-qty"><button data-qty="-1" data-id="' + g.id + '" aria-label="Less">' + App.icon('minus', 22) + '</button><span class="num">' + g.qty + '</span><button data-qty="1" data-id="' + g.id + '" aria-label="More">' + App.icon('plus', 22) + '</button></div>' +
+      '<div class="s-qty"><button data-qty="-1" data-id="' + g.id + '" aria-label="Less"' + (busy ? ' disabled' : '') + '>' + App.icon('minus', 22) + '</button><span class="num">' + g.qty + '</span><button data-qty="1" data-id="' + g.id + '" aria-label="More"' + (busy ? ' disabled' : '') + '>' + App.icon('plus', 22) + '</button></div>' +
       '</div>';
   }
 
   function listHTML() {
-    var items = open(), order = D.catOrder[V.store].concat(['Other']);
-    var groups = order.map(function (cat) { return { cat: cat, items: items.filter(function (g) { return g.cat === cat; }) }; }).filter(function (x) { return x.items.length; });
+    var items = open(), order = D.catOrder[isLive() ? 'all' : V.store].concat(['Other']);
+    var groups = order.map(function (cat) { return { cat: cat, items: items.filter(function (g) { return catOf(g) === cat; }) }; }).filter(function (x) { return x.items.length; });
     var d = done();
     return (items.length ? groups.map(function (gr) {
       return '<div class="s-cat" data-cat="' + gr.cat + '"><div class="s-cat-h"><span class="label">' + gr.cat + '</span><span class="label" data-cat-count>' + gr.items.length + '</span></div>' + gr.items.map(row).join('') + '</div>';
@@ -48,15 +49,14 @@
   function suggestHTML() {
     var q = V.query.trim().toLowerCase();
     if (q) {
-      var matches = D.catalog.filter(function (c) { return c[0].toLowerCase().indexOf(q) === 0; })
-        .concat(D.catalog.filter(function (c) { var i = c[0].toLowerCase().indexOf(q); return i > 0; })).slice(0, 5);
-      var exact = matches.some(function (m) { return m[0].toLowerCase() === q; });
+      var matches = catalogMatches(V.query, 5);
+      var exact = !!catalogEntry(V.query);
       return '<div class="label">Suggestions</div><div class="s-ac">' + matches.map(function (m) {
         var on = find(m[0], false);
         return '<button class="s-ac-row" data-add="' + App.esc(m[0]) + '"><b>' + App.esc(m[0]) + '</b><span class="label">' + (on ? 'On list · ×' + on.qty : m[1]) + '</span>' + App.icon('plus', 26) + '</button>';
       }).join('') + (exact ? '' : '<button class="s-ac-row s-ac-row--new" data-add="' + App.esc(V.query.trim()) + '"><b>Add “' + App.esc(V.query.trim()) + '”</b><span class="label">' + categorize(V.query) + '</span>' + App.icon('plus', 26) + '</button>') + '</div>';
     }
-    return '<div class="label">Usuals · tap to add</div><div class="s-usuals">' + D.usuals.map(usualTile).join('') + '</div>';
+    return '<div class="label">Usuals · tap to add</div><div class="s-usuals">' + USUALS.map(usualTile).join('') + '</div>';
   }
   function usualTile(name) {
     var on = find(name, false);
@@ -64,7 +64,7 @@
       '<b>' + App.esc(name) + '</b><span>' + (on ? App.icon('check', 16) + 'On list' + (on.qty > 1 ? ' ×' + on.qty : '') : categorize(name)) + '</span></button>';
   }
 
-  // ---- granular updates (full list + usuals rebuild costs ~500ms on the wall tablet)
+  // ---- granular updates for the demo list (full list + usuals rebuild costs ~500ms on the wall tablet)
   function swap(old, html) {
     var tmp = document.createElement('div');
     tmp.innerHTML = html;
@@ -82,15 +82,15 @@
     if (!n) c.parentNode.removeChild(c);
     else c.querySelector('[data-cat-count]').textContent = n;
   }
-  function inView(g) { return !g.done && (V.store === 'all' || g.store === V.store); }
+  function inView(g) { return !g.done && (isLive() || V.store === 'all' || g.store === V.store); }
   function insertRow(g) {
-    var cat = V.el.querySelector('.s-cat[data-cat="' + g.cat + '"]');
+    var cat = V.el.querySelector('.s-cat[data-cat="' + catOf(g) + '"]');
     if (!inView(g)) return paintHead();
     if (!cat) return paintList();
     var tmp = document.createElement('div');
     tmp.innerHTML = row(g);
     cat.appendChild(tmp.firstChild);
-    catCount(g.cat);
+    catCount(catOf(g));
     paintHead();
   }
   function removeRow(g) {
@@ -98,7 +98,7 @@
     var drawer = V.el.querySelector('.s-drawer');
     if (!r || !drawer || V.drawer || !open().length) return paintList();
     r.parentNode.removeChild(r);
-    catCount(g.cat);
+    catCount(catOf(g));
     drawer.querySelector('.num').textContent = '(' + done().length + ')';
     paintHead();
   }
@@ -113,20 +113,27 @@
   function paintList() { var l = V.el.querySelector('.s-list'); var st = l.scrollTop; l.innerHTML = listHTML(); l.scrollTop = st; paintHead(); }
   function paintSuggest() { V.el.querySelector('.s-suggest').innerHTML = suggestHTML(); }
   function paintHead() {
-    var all = D.groceries.filter(function (g) { return !g.done; });
+    var all = allItems().filter(function (g) { return !g.done; });
     V.el.querySelector('.s-count').innerHTML = '<span class="num">' + open().length + '</span> to get';
-    V.el.querySelector('.s-stores').innerHTML = [['all', 'All']].concat(D.stores.map(function (s) { return [s.id, s.name]; })).map(function (s) {
+    var storesEl = V.el.querySelector('.s-stores');
+    if (isLive()) {
+      storesEl.hidden = true;
+      storesEl.innerHTML = '';
+      return;
+    }
+    storesEl.hidden = false;
+    storesEl.innerHTML = [['all', 'All']].concat(D.stores.map(function (s) { return [s.id, s.name]; })).map(function (s) {
       var n = s[0] === 'all' ? all.length : all.filter(function (g) { return g.store === s[0]; }).length;
       return '<button class="' + (V.store === s[0] ? 'is-on' : '') + '" data-store="' + s[0] + '">' + s[1] + ' <span class="num">' + n + '</span></button>';
     }).join('');
   }
   function render() {
     V.el.innerHTML = '<div class="shop">' +
-      '<header class="s-head"><div><div class="label">Shared list' + (D.live ? ' <span class="live-demo">Demo</span>' : '') + '</div><h1 class="serif">Groceries</h1></div><div class="s-count"></div><div class="seg s-stores"></div></header>' +
+      '<header class="s-head"><div><div class="label">Shared list' + (isLive() ? ' <span class="live-demo">Live</span>' : '') + '</div><h1 class="serif">Groceries</h1></div><div class="s-count"></div><div class="seg s-stores"></div></header>' +
       '<div class="s-list"></div>' +
       '<aside class="s-side">' +
       '  <div class="s-add">' +
-      '    <label class="s-input-wrap">' + App.icon('plus', 30) + '<input class="s-input" placeholder="Add an item…" autocomplete="off" enterkeyhint="done"></label>' +
+      '    <label class="s-input-wrap">' + App.icon('plus', 30) + '<input class="s-input" placeholder="Add an item…" autocomplete="off" enterkeyhint="done" maxlength="80"></label>' +
       '  </div>' +
       '  <div class="s-suggest"></div>' +
       '</aside></div>';
@@ -137,7 +144,128 @@
     paintList(); paintSuggest();
   }
 
+  // ---- live list: every change goes to /api/shopping, and the server tells other screens
+  function applyLive(data) {
+    var next = mergeShopping(D.shopping, data);
+    if (!next) return false;
+    D.shopping = next;
+    return true;
+  }
+  function liveChanged() {
+    render();
+    App.emit('data');
+  }
+  function liveError(error) {
+    App.toast(App.esc(shoppingError(error, 'dashboard')), { tone: 'error', icon: 'cart', ms: 4500 });
+  }
+
+  function liveRefresh() {
+    liveClient.read().then(function (data) {
+      if (!applyLive(data)) return;
+      liveChanged();
+    }).catch(function () {});
+  }
+
+  function liveAdd(raw) {
+    var name = String(raw || '').trim();
+    if (!name) return;
+    var input = V.el.querySelector('.s-input');
+    V.query = '';
+    if (input) input.value = '';
+    paintSuggest();
+    liveClient.add(name).then(function (data) {
+      var item = data.item || null;
+      liveChanged();
+      if (item) flash(item);
+      var msg = item && item.qty > 1
+        ? 'Already on the list · now <b>×' + item.qty + '</b> ' + App.esc(item.name)
+        : 'Added <b>' + App.esc(item ? item.name : name) + '</b>';
+      App.toast(msg, { icon: 'cart', ms: 3000 });
+    }).catch(function (error) {
+      V.query = name;
+      if (input) input.value = name;
+      paintSuggest();
+      liveError(error);
+    });
+  }
+
+  function liveCheck(g, rowEl) {
+    if (V.pending[g.id]) return;
+    var want = !g.done;
+    V.pending[g.id] = true;
+    if (rowEl) rowEl.classList.add('is-checking');
+    liveClient.setDone(g.id, want).then(function () {
+      delete V.pending[g.id];
+      liveChanged();
+      if (!want) return;
+      var id = g.id, label = g.name;
+      App.toast('<b>' + App.esc(label) + '</b> checked off', {
+        icon: 'check',
+        undo: function () {
+          liveClient.setDone(id, false).then(function () {
+            liveChanged();
+            App.toast('Added back <b>' + App.esc(label) + '</b>', { icon: 'cart', ms: 2200 });
+          }).catch(liveError);
+        }
+      });
+    }).catch(function (error) {
+      delete V.pending[g.id];
+      liveChanged();
+      liveError(error);
+    });
+  }
+
+  function liveRevive(g) {
+    liveClient.setDone(g.id, false).then(function () {
+      liveChanged();
+      App.toast('Added back <b>' + App.esc(g.name) + '</b>', { icon: 'cart', ms: 2500 });
+    }).catch(liveError);
+  }
+
+  function liveQty(g, delta) {
+    if (V.qtyBusy[g.id]) return;
+    var prev = g.qty;
+    var next = stepQty(prev, delta);
+    if (next === prev) return;
+    V.qtyBusy[g.id] = true;
+    g.qty = next;
+    var num = V.el.querySelector('.s-list [data-id="' + g.id + '"] .s-qty .num');
+    if (num) num.textContent = next;
+    refreshSuggestFor(g);
+    liveClient.changeQty(g.id, delta).then(function () {
+      delete V.qtyBusy[g.id];
+      liveChanged();
+    }).catch(function (error) {
+      delete V.qtyBusy[g.id];
+      var cur = byId(g.id);
+      if (cur && cur.qty === next) cur.qty = prev;
+      liveChanged();
+      liveError(error);
+      liveRefresh();
+    });
+  }
+
+  function liveClear() {
+    liveClient.clearDone().then(function (data) {
+      var cleared = Array.isArray(data.cleared) ? data.cleared : [];
+      V.drawer = false;
+      liveChanged();
+      if (!cleared.length) return;
+      App.toast('Cleared ' + cleared.length + ' item' + (cleared.length === 1 ? '' : 's'), {
+        icon: 'check',
+        undo: function () {
+          liveClient.restore(cleared).then(function () {
+            liveChanged();
+            App.toast('Items restored', { icon: 'undo', ms: 2200 });
+          }).catch(liveError);
+        }
+      });
+    }).catch(liveError);
+  }
+
+  // ---- demo list
   function add(name) {
+    if (isLive()) return liveAdd(name);
     name = name.trim();
     var g = find(name, false), msg;
     if (g) {
@@ -150,7 +278,7 @@
       msg = 'Added back <b>' + App.esc(g.name) + '</b>';
       paintList();
     } else {
-      var cat = D.catalog.filter(function (c) { return c[0].toLowerCase() === name.toLowerCase(); })[0];
+      var cat = catalogEntry(name);
       g = { id: D._gid(), name: cat ? cat[0] : name.charAt(0).toUpperCase() + name.slice(1), cat: categorize(name), qty: 1, store: V.store === 'all' ? 'grocer' : V.store, done: false, note: '' };
       D.groceries.push(g);
       msg = 'Added <b>' + App.esc(g.name) + '</b> to ' + g.cat;
@@ -195,13 +323,17 @@
   function onClick(e) {
     var t;
     if ((t = e.target.closest('[data-check]'))) {
-      var g = D.groceries.filter(function (x) { return x.id === t.dataset.check; })[0];
-      if (g && !V.pending[g.id]) check(g);
-      else if (g) { delete V.pending[g.id]; t.parentNode.classList.remove('is-checking'); }
+      var g = byId(t.dataset.check);
+      if (!g) return;
+      if (isLive()) return liveCheck(g, t.parentNode);
+      if (!V.pending[g.id]) check(g);
+      else { delete V.pending[g.id]; t.parentNode.classList.remove('is-checking'); }
       return;
     }
     if ((t = e.target.closest('[data-qty]'))) {
-      var q = D.groceries.filter(function (x) { return x.id === t.dataset.id; })[0];
+      var q = byId(t.dataset.id);
+      if (!q) return;
+      if (isLive()) return liveQty(q, +t.dataset.qty);
       q.qty = Math.max(1, q.qty + +t.dataset.qty);
       t.parentNode.querySelector('.num').textContent = q.qty;
       refreshSuggestFor(q);
@@ -211,11 +343,14 @@
     if ((t = e.target.closest('[data-store]'))) { V.store = t.dataset.store; return paintList(); }
     if ((t = e.target.closest('[data-drawer]'))) { V.drawer = !V.drawer; return paintList(); }
     if ((t = e.target.closest('[data-revive]'))) {
-      var r = D.groceries.filter(function (x) { return x.id === t.dataset.revive; })[0];
+      var r = byId(t.dataset.revive);
+      if (!r) return;
+      if (isLive()) return liveRevive(r);
       r.done = false; paintList(); paintSuggest(); App.emit('data');
       return App.toast('Added back <b>' + App.esc(r.name) + '</b>', { icon: 'cart', ms: 2500 });
     }
     if ((t = e.target.closest('[data-clear]'))) {
+      if (isLive()) return liveClear();
       var gone = done();
       D.groceries = D.groceries.filter(function (x) { return gone.indexOf(x) < 0; });
       V.drawer = false;
@@ -229,6 +364,7 @@
   App.register('shopping', {
     show: function (el) {
       if (!V.el) { V.el = el; el.addEventListener('click', onClick); }
+      if (isLive()) V.store = 'all';
       render();
     }
   });

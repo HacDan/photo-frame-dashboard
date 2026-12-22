@@ -1,6 +1,8 @@
 // Live data from the local Home Assistant service.
 // The data-service page waits for the first snapshot, so the frame never shows the demo family.
 // The static public demo has no data service and keeps its demo data.
+import { mergeShopping } from './shopping-shared.js';
+
 (function () {
   'use strict';
   var D = window.DATA;
@@ -8,8 +10,17 @@
   var REQUEST_MS = 30000;
   var timer = null;
   var busy = false;
+  var again = false;
   var tried = false;
+  var refreshTimer = null;
+  var refreshAt = 0;
   var staleEl = null;
+  var stream = null;
+  var streamGen = 0;
+  var streamTimer = null;
+  var streamIndex = 0;
+  var streamWarned = false;
+  var STREAM_RETRY = [1000, 2000, 5000, 15000, 60000];
 
   function idList(list, fallback) {
     var ids = Array.isArray(list) && list.length ? list.slice() : fallback.slice();
@@ -27,6 +38,7 @@
         rgb: p.rgb,
         ink: p.ink,
         home: !!p.home,
+        presence: p.presence !== false,
         status: p.status || (p.home ? 'Home' : 'Away'),
         eta: p.eta || null
       };
@@ -45,7 +57,10 @@
         people: ids,
         loc: e.loc || '',
         notes: e.notes || '',
-        travel: e.travel || null
+        travel: e.travel || null,
+        calendar: e.calendar || '',
+        calendarName: e.calendarName || '',
+        calendarColor: e.calendarColor || ''
       };
     }).filter(function (e) { return !isNaN(+e.start) && !isNaN(+e.end); });
 
@@ -66,13 +81,36 @@
       D.media = snapshot.media || null;
       D.mediaLive = true;
     }
+    if (snapshot.mediaPlayers !== undefined) {
+      D.mediaPlayers = Array.isArray(snapshot.mediaPlayers) ? snapshot.mediaPlayers : [];
+      D.mediaPlayersLive = true;
+    }
+    if (snapshot.chores !== undefined) D.todayChores = snapshot.chores || null;
+    if (snapshot.shopping !== undefined) {
+      var shop = mergeShopping(D.shopping, snapshot.shopping);
+      if (shop) D.shopping = shop;
+      else if (!D.shopping) D.shopping = { items: [], updated: null };
+    }
+    if (snapshot.dinner !== undefined) D.dinner = snapshot.dinner || null;
+    if (snapshot.music !== undefined) {
+      D.music = snapshot.music || null;
+      D.musicLive = true;
+    }
+    if (snapshot.homeRoutines !== undefined) D.homeRoutines = snapshot.homeRoutines || [];
+    if (snapshot.napTimer !== undefined) D.napTimer = snapshot.napTimer || null;
+    if (snapshot.alarm !== undefined) D.alarm = snapshot.alarm || null;
+    if (snapshot.safety !== undefined) D.safety = snapshot.safety || null;
+    if (snapshot.frontDoor !== undefined) D.frontDoor = snapshot.frontDoor || null;
+    maybeDoorbellSnapshot(snapshot);
+    if (snapshot.house !== undefined) D.house = snapshot.house || null;
     // Pictures of the day and Immich family photos. An empty list must replace the
     // demo photos, or a frame with no sources would show another household's pictures.
     D.photos = Array.isArray(snapshot.photos) ? snapshot.photos : [];
     D.photosLive = D.photos.length > 0;
     D.live = {
       source: snapshot.source || 'live',
-      updated: snapshot.updated || null
+      updated: snapshot.updated || null,
+      revision: typeof snapshot.revision === 'number' ? snapshot.revision : 0
     };
     D.liveState = D.live.source === 'live' ? 'live' : 'stale';
     document.documentElement.dataset.live = D.live.source;
@@ -80,6 +118,24 @@
     App.emit('data');
     if (App.current) App.rerender();
     return true;
+  }
+
+  // Fallback when the push stream missed a doorbell event or the frame loaded during a ring.
+  // Use the server's response time, so a wrong frame clock does not hide a fresh press.
+  function maybeDoorbellSnapshot(snapshot) {
+    var fd = D.frontDoor;
+    var bell = fd && fd.doorbell;
+    if (!bell || !bell.lastPressed || !App.doorbellLive) return;
+    // detectedAt is when Home Assistant learned about the press. It can be later than the
+    // Ring event time when Ring's live push is down and the activity sensor updates by polling.
+    var at = Date.parse(bell.detectedAt || bell.lastPressed);
+    if (!isFinite(at)) return;
+    var serverAt = Date.parse(snapshot && snapshot.serverTime);
+    var ref = isFinite(serverAt) ? serverAt : Date.now();
+    var windowMs = Number(bell.windowMs) > 0 ? Number(bell.windowMs) : App.doorbellWindow;
+    var age = ref - at;
+    if (age < -10000 || age > windowMs) return;
+    App.doorbellLive({ entity_id: bell.entity_id, pressed_at: bell.lastPressed, camera: fd.camera, windowMs: windowMs });
   }
 
   // ------------------------------------------------------------ boot screen
@@ -139,6 +195,18 @@
     D.rooms = [];
     D.cameras = [];
     D.media = null;
+    D.mediaPlayers = [];
+    D.mediaPlayersLive = false;
+    D.todayChores = null;
+    D.shopping = null;
+    D.dinner = null;
+    D.music = null;
+    D.homeRoutines = [];
+    D.napTimer = null;
+    D.alarm = null;
+    D.safety = null;
+    D.frontDoor = null;
+    D.house = null;
     D.photos = [];
     D.photosLive = false;
     D.weatherLive = false;
@@ -176,7 +244,8 @@
 
   // ------------------------------------------------------------ load
   function load() {
-    if (busy) return Promise.resolve(false);
+    if (busy) { again = true; return Promise.resolve(false); }
+    again = false;
     busy = true;
     var first = !tried;
     tried = true;
@@ -207,6 +276,7 @@
         hideStale();
         if (App.boot) App.boot();
         setBoot('ready');
+        connectStream();
         return true;
       })
       .catch(function (error) {
@@ -238,10 +308,147 @@
         if (staleEl) staleEl.querySelector('button').disabled = false;
         var retry = document.getElementById('bootRetry');
         if (retry && !retry.hidden) retry.disabled = false;
+        if (again) { again = false; load(); }
       });
   }
 
-  App.refreshLive = load;
+  // Coalesce refresh requests and never drop one that lands during a request.
+  function schedule(delay) {
+    if (!SERVICE) return;
+    var ms = Math.max(0, Number(delay) || 0);
+    var at = Date.now() + ms;
+    if (refreshTimer && refreshAt <= at) return;
+    clearTimeout(refreshTimer);
+    refreshAt = at;
+    refreshTimer = setTimeout(function () {
+      refreshTimer = null;
+      refreshAt = 0;
+      load();
+    }, ms);
+  }
+
+  App.refreshLive = schedule;
+  App.refreshAfterAction = function (delay) {
+    schedule(delay == null ? 400 : delay);
+  };
+  App.on('wake', function () { schedule(0); });
+  App.on('navigate', function (info) {
+    if (info && info.name === 'home' && info.prev && info.prev !== 'home') schedule(0);
+  });
+
+  // ------------------------------------------------------------ live update stream
+  // One-way stream from the server. It only says that a new snapshot is ready. The
+  // existing loader merges notices and keeps the 60-second poll as a fallback.
+  function stopStream() {
+    streamGen++;
+    if (stream && stream.controller) {
+      try { stream.controller.abort(); } catch (e) {}
+    }
+    stream = null;
+    if (streamTimer) {
+      clearTimeout(streamTimer);
+      streamTimer = null;
+    }
+  }
+
+  function streamRetry() {
+    stream = null;
+    if (!SERVICE) return;
+    if (!streamWarned) {
+      streamWarned = true;
+      console.warn('[home] Live updates stream unavailable; using polling.');
+    }
+    if (streamTimer) return;
+    var delay = STREAM_RETRY[Math.min(streamIndex, STREAM_RETRY.length - 1)];
+    streamIndex = Math.min(streamIndex + 1, STREAM_RETRY.length - 1);
+    streamTimer = setTimeout(function () {
+      streamTimer = null;
+      connectStream();
+    }, delay);
+  }
+
+  function noteStreamRevision(revision) {
+    if (typeof revision !== 'number') return;
+    if (App.mode === 'ambient' || App.mode === 'night') return;
+    if (document.hidden) return;
+    if (D.live && D.live.revision === revision) return;
+    schedule(0);
+  }
+
+  function handleStreamBlock(block) {
+    if (!block) return;
+    var lines = block.split(/\r?\n/);
+    var name = 'message';
+    var data = '';
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!line || line.charAt(0) === ':') continue;
+      var at = line.indexOf(':');
+      var field = at < 0 ? line : line.slice(0, at);
+      var value = at < 0 ? '' : line.slice(at + 1);
+      if (value.charAt(0) === ' ') value = value.slice(1);
+      if (field === 'event') name = value;
+      else if (field === 'data') data += (data ? '\n' : '') + value;
+    }
+    if (!data) return;
+    var msg;
+    try { msg = JSON.parse(data); } catch (e) { return; }
+    if (name === 'doorbell') {
+      if (App.doorbellLive) App.doorbellLive(msg);
+      return;
+    }
+    if (name === 'shopping') {
+      // The shared list changed on another screen. Apply it without waiting for the poll.
+      if (msg && Array.isArray(msg.items)) {
+        var next = mergeShopping(D.shopping, msg);
+        if (next) {
+          D.shopping = next;
+          App.emit('data');
+          if (App.mode === 'day' && App.current) App.rerender();
+        }
+      } else schedule(0);
+      return;
+    }
+    if (name === 'ready' || name === 'snapshot') noteStreamRevision(msg && msg.revision);
+  }
+
+  function connectStream() {
+    if (!SERVICE || stream || streamTimer) return;
+    if (typeof fetch !== 'function' || typeof TextDecoder !== 'function') return;
+    var gen = ++streamGen;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var current = { controller: controller };
+    stream = current;
+    fetch('/api/events', {
+      cache: 'no-store',
+      headers: App.apiHeaders(),
+      signal: controller ? controller.signal : undefined
+    }).then(function (res) {
+      if (gen !== streamGen || stream !== current) return null;
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.body || typeof res.body.getReader !== 'function') throw new Error('No stream body');
+      streamIndex = 0;
+      streamWarned = false;
+      var reader = res.body.getReader();
+      var decoder = new TextDecoder();
+      var buffer = '';
+      function readLoop() {
+        return reader.read().then(function (part) {
+          if (part.done) throw new Error('stream closed');
+          if (gen !== streamGen || stream !== current) return;
+          buffer += decoder.decode(part.value, { stream: true });
+          var blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop();
+          for (var i = 0; i < blocks.length; i++) handleStreamBlock(blocks[i]);
+          return readLoop();
+        });
+      }
+      return readLoop();
+    }).catch(function () {
+      if (gen !== streamGen || stream !== current) return;
+      streamRetry();
+    });
+  }
 
   function start() {
     if (SERVICE) {
@@ -257,10 +464,14 @@
     }
     load();
     clearInterval(timer);
-    timer = setInterval(function () { load(); }, 60000);
+    timer = setInterval(function () { schedule(0); }, 60000);
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) load();
+      if (!document.hidden) {
+        schedule(0);
+        connectStream();
+      }
     });
+    window.addEventListener('pagehide', stopStream);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);

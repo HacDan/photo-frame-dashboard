@@ -1,4 +1,5 @@
 import { defineConfig, loadEnv } from 'vite';
+import { fileURLToPath } from 'node:url';
 import { markServiceHtml } from './server/html-marker.mjs';
 
 // The wall tablet runs Android WebView 106 — keep JS output within Chromium 106.
@@ -38,6 +39,12 @@ export default defineConfig(({ mode }) => {
     build: {
       target: 'chrome106',
       cssTarget: 'chrome61',
+      rollupOptions: {
+        input: {
+          main: fileURLToPath(new URL('./index.html', import.meta.url)),
+          shop: fileURLToPath(new URL('./shop.html', import.meta.url)),
+        },
+      },
     },
     server: {
       host: '127.0.0.1',

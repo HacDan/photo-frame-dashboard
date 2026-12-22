@@ -1,15 +1,21 @@
-// Home control: status summary, scenes, rooms of tiles, cameras, media.
+// Home control: summary, house status, routines, safety, rooms, alarm, front door, media.
+// Demo mode keeps the old scenes and two-camera block.
 (function () {
   'use strict';
   var D = window.DATA;
-  var V = { el: null, pending: {}, scene: null, camTimer: null, camAge: 4, pihole: null, piholeBusy: false, piholeTimer: null, piholeNext: 0, piholeSeq: 0 };
+  var V = {
+    el: null, pending: {}, scene: null, camTimer: null, camAge: 4,
+    pihole: null, piholeBusy: false, piholeTimer: null, piholeNext: 0, piholeSeq: 0,
+    scriptBusy: {}, alarmBusy: false, chimeBusy: false, outsideBusy: false,
+    mediaHold: null,
+  };
 
   function dev(id) { return D.devices.filter(function (d) { return d.id === id; })[0]; }
 
   // Camera images and artwork use App.keyed, because an image tag cannot send the key header.
   function camById(id) { return (D.cameras || []).filter(function (c) { return c.id === id; })[0]; }
   function camSrc(c, w) {
-    if (D.camerasLive) return App.keyed('/api/camera/' + c.id + '?t=' + Date.now());
+    if (D.camerasLive) return App.keyed('/api/camera/' + c.id + '?w=' + (w || 800) + '&t=' + Date.now());
     return App.img(c.seed, w, 500);
   }
 
@@ -22,7 +28,7 @@
       App.toast('<b>' + App.esc(d.name) + '</b> is unavailable', { tone: 'error', icon: 'bolt' });
       return Promise.resolve(false);
     }
-    if (d.type === 'light' && d.dimmable === false) patch = { on: !!patch.on };
+    if ((d.type === 'light' || d.type === 'fan') && d.dimmable === false) patch = { on: !!patch.on };
     var before = {};
     Object.keys(patch).forEach(function (k) { before[k] = d[k]; d[k] = patch[k]; });
     V.pending[id] = true;
@@ -66,6 +72,347 @@
     }).then(function (res) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
+    }).then(function (data) {
+      if (App.refreshAfterAction) App.refreshAfterAction();
+      return data;
+    });
+  }
+
+  function sendControlScript(script) {
+    return fetch('/api/control', {
+      method: 'POST',
+      headers: App.apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ script: script })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }).then(function (data) {
+      if (App.refreshAfterAction) App.refreshAfterAction(900);
+      return data;
+    });
+  }
+
+  function clock(seconds) {
+    seconds = Math.max(0, Math.round(seconds));
+    var h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), s = seconds % 60;
+    if (h) return h + ':' + (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  function napLabel() {
+    var n = D.napTimer;
+    if (!n) return '';
+    if (n.state === 'active') {
+      var left = n.endsAt ? Math.max(0, Math.round((new Date(n.endsAt).getTime() - Date.now()) / 1000)) : (n.remaining || 0);
+      return clock(left) + ' left';
+    }
+    if (n.state === 'paused') return 'Paused · ' + clock(n.remaining || 0);
+    return 'Off';
+  }
+
+  function timeAgo(iso) {
+    if (!iso) return 'No activity yet';
+    var t = new Date(iso).getTime();
+    if (!isFinite(t)) return 'No activity yet';
+    var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return 'Just now';
+    var m = Math.round(s / 60);
+    if (m < 60) return m + 'm ago';
+    var h = Math.round(m / 60);
+    if (h < 24) return h + 'h ago';
+    return Math.round(h / 24) + 'd ago';
+  }
+
+  function runRoutine(script, name) {
+    if (!D.controlLive) {
+      App.toast('Routines are live-only for now', { icon: 'bolt', ms: 2200 });
+      return;
+    }
+    if (V.scriptBusy[script]) return;
+    V.scriptBusy[script] = true;
+    paintRoutines();
+    sendControlScript(script).then(function () {
+      delete V.scriptBusy[script];
+      paintRoutines();
+      App.toast('<b>' + App.esc(name) + '</b> started', { icon: 'bolt', ms: 2200 });
+    }).catch(function () {
+      delete V.scriptBusy[script];
+      paintRoutines();
+      App.toast('Couldn’t run <b>' + App.esc(name) + '</b>', { tone: 'error', icon: 'bolt' });
+    });
+  }
+
+  function toggleNap() {
+    var n = D.napTimer;
+    if (!n) return;
+    if (!D.controlLive) {
+      App.toast('Nap timer is live-only for now', { icon: 'clock', ms: 2200 });
+      return;
+    }
+    if (V.scriptBusy[n.script]) return;
+    V.scriptBusy[n.script] = true;
+    paintRoutines();
+    var wasOn = n.state === 'active' || n.state === 'paused';
+    sendControlScript(n.script).then(function () {
+      delete V.scriptBusy[n.script];
+      paintRoutines();
+      App.toast(wasOn ? 'Nap timer <b>stopped</b>' : 'Nap timer <b>started</b>', { icon: 'clock', ms: 2200 });
+    }).catch(function () {
+      delete V.scriptBusy[n.script];
+      paintRoutines();
+      App.toast('Couldn’t change the <b>nap timer</b>', { tone: 'error', icon: 'clock' });
+    });
+  }
+
+  function routines() {
+    var list = D.homeRoutines || [];
+    var tiles = list.map(function (r) {
+      var busy = !!V.scriptBusy[r.script];
+      return '<button type="button" class="routine' + (busy ? ' is-busy' : '') + '" data-script="' + App.esc(r.script) + '" data-rname="' + App.esc(r.name) + '"' + (r.available === false || busy ? ' disabled' : '') + '>' +
+        '<span class="routine-ic">' + App.icon(r.icon || 'bolt', 24) + '</span>' +
+        '<span class="routine-name">' + App.esc(r.name) + '</span></button>';
+    }).join('');
+    var n = D.napTimer;
+    var nap = '';
+    if (n) {
+      var active = n.state === 'active' || n.state === 'paused';
+      var busy = !!V.scriptBusy[n.script];
+      nap = '<button type="button" class="routine routine--nap' + (active ? ' is-on' : '') + (busy ? ' is-busy' : '') + '" data-nap' + (busy ? ' disabled' : '') + '>' +
+        '<span class="routine-ic">' + App.icon('clock', 24) + '</span>' +
+        '<span class="routine-name">Nap Timer</span>' +
+        '<small class="nap-sub">' + (busy ? 'Working…' : napLabel()) + '</small></button>';
+    }
+    if (!tiles && !nap) return '';
+    return '<div class="routines-head"><span class="label">Routines</span><span class="label">Tap to run</span></div><div class="routines-grid">' + tiles + nap + '</div>';
+  }
+
+  function paintRoutines() {
+    if (!V.el) return;
+    var box = V.el.querySelector('.hc-routines');
+    if (box) box.innerHTML = routines();
+  }
+
+  function alarm() {
+    var a = D.alarm;
+    if (!a) {
+      return '<div class="alarm-top"><span class="label">House Alarm</span><span class="alarm-ic">' + App.icon('shield', 24) + '</span></div>' +
+        '<b class="alarm-state is-off">Not connected</b><small class="alarm-hint">Add an alarm panel in Home Assistant</small>';
+    }
+    var cls = a.available === false ? ' is-off' : a.state === 'triggered' ? ' is-alert' : a.state === 'disarmed' ? ' is-off' : ' is-armed';
+    var modes = a.modes.map(function (m) {
+      return '<button type="button" class="alarm-mode' + (m.active ? ' is-on' : '') + '" data-alarm="' + m.id + '"' + (a.available === false || V.alarmBusy ? ' disabled' : '') + '>' + App.esc(m.label) + '</button>';
+    }).join('');
+    return '<div class="alarm-top"><span class="label">House Alarm</span><span class="alarm-ic">' + App.icon('shield', 24) + '</span></div>' +
+      '<b class="alarm-state' + cls + '">' + App.esc(a.label) + '</b>' +
+      '<div class="alarm-modes">' + modes + '</div>' +
+      '<small class="alarm-hint">' + (a.available === false ? 'Alarm is unavailable' : V.alarmBusy ? 'Talking to Home Assistant…' : 'Hold a mode for 1 second') + '</small>';
+  }
+
+  function bindAlarm() {
+    if (!V.el) return;
+    App.$$('[data-alarm]', V.el).forEach(function (btn) {
+      var mode = btn.dataset.alarm;
+      App.hold(btn, 1000, {
+        enabled: function () {
+          var a = D.alarm;
+          var m = a && a.modes.filter(function (x) { return x.id === mode; })[0];
+          return !!m && !m.active && a.available !== false && !V.alarmBusy;
+        },
+        done: function () { setAlarm(mode); },
+        cancel: function () {
+          var a = D.alarm;
+          var m = a && a.modes.filter(function (x) { return x.id === mode; })[0];
+          if (m && !m.active) App.toast('Hold for a second to set the alarm to <b>' + App.esc(m.label) + '</b>', { icon: 'shield', ms: 1800 });
+        }
+      });
+    });
+  }
+
+  function paintAlarm() {
+    if (!V.el) return;
+    var box = V.el.querySelector('.hc-alarm');
+    if (!box) return;
+    box.innerHTML = alarm();
+    bindAlarm();
+  }
+
+  function setAlarm(mode) {
+    var a = D.alarm;
+    if (!a || a.available === false || V.alarmBusy) return;
+    if (!D.controlLive) {
+      App.toast('Alarm controls are live-only for now', { icon: 'shield', ms: 2200 });
+      return;
+    }
+    var target = a.modes.filter(function (m) { return m.id === mode; })[0];
+    if (!target || target.active) return;
+    V.alarmBusy = true;
+    paintAlarm();
+    sendControl(a.entity_id, { mode: mode }).then(function () {
+      V.alarmBusy = false;
+      a.modes.forEach(function (m) { m.active = m.id === mode; });
+      a.state = mode === 'disarm' ? 'disarmed' : 'armed_' + mode;
+      a.label = target.label;
+      paintAlarm();
+      paintHouse();
+      App.toast('Alarm set to <b>' + App.esc(target.label) + '</b>', { icon: 'shield', ms: 2500 });
+    }).catch(function () {
+      V.alarmBusy = false;
+      paintAlarm();
+      App.toast('Couldn’t change the <b>house alarm</b>', { tone: 'error', icon: 'shield' });
+    });
+  }
+
+  function house() {
+    var h = D.house;
+    if (!h) return '';
+    var a = D.alarm || h.alarm;
+    var alarmText = a ? (a.available === false ? 'Offline' : a.label) : 'None';
+    var alarmCls = !a ? '' : a.available === false ? '' : a.state === 'triggered' ? ' is-warn' : a.state === 'disarmed' ? '' : ' is-on';
+    var lockDevices = D.devices.filter(function (d) { return d.type === 'lock'; });
+    var locks = lockDevices.length ? {
+      total: lockDevices.length,
+      locked: lockDevices.every(function (d) { return d.locked; }),
+      unlocked: lockDevices.filter(function (d) { return !d.locked; }).map(function (d) { return d.name; })
+    } : (h.locks || { total: 0, locked: false, unlocked: [] });
+    var lockText = !locks.total ? 'None' : locks.locked ? 'Locked' : (locks.unlocked && locks.unlocked.length ? locks.unlocked.length + ' open' : 'Unlocked');
+    var lockCls = locks.total && !locks.locked ? ' is-warn' : '';
+    var doors = (h.doors || []).map(function (d) {
+      var text = !d.available ? 'Offline' : d.open ? 'Open' : 'Closed';
+      return '<span class="house-pill' + (d.open ? ' is-warn' : '') + '">' + App.icon('door', 18) + '<span>' + App.esc(d.name) + '</span><b>' + text + '</b></span>';
+    }).join('');
+    var out = h.outsideLights;
+    var outDev = out && dev(out.entity_id);
+    var outOn = outDev ? outDev.on : !!(out && out.on);
+    var outAvailable = outDev ? outDev.available !== false : !!(out && out.available !== false);
+    var outText = !out ? 'None' : !outAvailable ? 'Offline' : outOn ? 'On' : 'Off';
+    var outCls = out && outAvailable && outOn ? ' is-on' : '';
+    return '<span class="house-pill' + alarmCls + '">' + App.icon('shield', 18) + '<span>Alarm</span><b>' + App.esc(alarmText) + '</b></span>' +
+      '<button type="button" class="house-pill' + lockCls + '" data-house="locks">' + App.icon(locks.total && locks.locked ? 'lock' : 'unlock', 18) + '<span>Locks</span><b>' + App.esc(lockText) + '</b></button>' +
+      doors +
+      '<button type="button" class="house-pill' + outCls + '" data-house="outside">' + App.icon('bulb', 18) + '<span>Outside</span><b>' + outText + '</b></button>';
+  }
+
+  function paintHouse() {
+    if (!V.el) return;
+    var box = V.el.querySelector('.hc-house');
+    if (box) box.innerHTML = house();
+  }
+
+  function safety() {
+    var s = D.safety;
+    if (!s) {
+      return '<div class="safety-top"><span class="safety-ic">' + App.icon('shield', 24) + '</span><div class="safety-tx"><span class="label">Safety</span><b>Not connected</b></div></div>';
+    }
+    var title = s.status === 'leak' ? 'Water leak' : s.status === 'attention' ? 'Needs attention' : 'All clear';
+    var leaks = (s.leaks || []).map(function (l) {
+      var c = l.active ? ' is-alert' : l.offline ? ' is-warn' : ' is-ok';
+      var t = l.active ? 'Leak' : l.offline ? 'Offline' : 'Dry';
+      return '<span class="leak' + c + '"><i></i>' + App.esc(l.name) + ' <b>' + t + '</b></span>';
+    }).join('');
+    return '<div class="safety-top"><span class="safety-ic">' + App.icon('shield', 24) + '</span><div class="safety-tx"><span class="label">Safety</span><b>' + title + '</b></div><span class="safety-detail">' + App.esc(s.detail || '') + '</span></div>' +
+      '<div class="safety-leaks">' + leaks + '</div>';
+  }
+
+  function paintSafety() {
+    if (!V.el) return;
+    var box = V.el.querySelector('.hc-safety');
+    if (!box) return;
+    var s = D.safety;
+    box.className = 'hc-safety card' + (s && s.status === 'leak' ? ' is-alert' : s && s.status === 'attention' ? ' is-warn' : '');
+    box.innerHTML = safety();
+  }
+
+  function frontDoor() {
+    var fd = D.frontDoor;
+    if (!fd) {
+      return '<div class="fd-head"><span class="label">Front Door</span></div><div class="fd-empty">' + App.icon('door', 40) + '<span>Connect Home Assistant to see the front door</span></div>';
+    }
+    var cam = fd.camera || {};
+    var camOk = cam.available !== false;
+    var camHtml;
+    if (!camOk) {
+      camHtml = '<div class="fd-cam fd-cam--empty"><span>Camera unavailable</span></div>';
+    } else {
+      camHtml = '<button type="button" class="fd-cam" data-fd-cam><img src="' + camSrc(cam, 800) + '" alt=""><span class="fd-age">' + (V.camAge ? V.camAge + 's ago' : 'Live') + '</span></button>';
+    }
+    var batt = fd.battery == null ? '—' : fd.battery + '%';
+    var battCls = fd.battery != null && fd.battery <= 20 ? ' is-warn' : '';
+    var chime = fd.chime;
+    var chimeHtml = chime
+      ? '<button type="button" class="fd-chime' + (chime.on ? ' is-on' : '') + (chime.available === false ? ' is-unavailable' : '') + '" data-chime' + (chime.available === false || V.chimeBusy ? ' disabled' : '') + '>' +
+        '<span class="fd-chime-ic">' + App.icon('bell', 22) + '</span>' +
+        '<span class="fd-chime-tx"><b>Chime</b><small>' + (chime.available === false ? 'Unavailable' : V.chimeBusy ? 'Working…' : chime.on ? 'On' : 'Off') + '</small></span>' +
+        '<span class="fd-chime-sw"><i></i></span></button>'
+      : '';
+    return '<div class="fd-head"><span class="label">Front Door</span><span class="fd-live' + (camOk ? '' : ' is-offline') + '"><i></i>' + (camOk ? 'Live' : 'Offline') + '</span></div>' +
+      camHtml +
+      '<div class="fd-info">' +
+        '<div class="fd-row"><span class="label">Last activity</span><b class="fd-last">' + App.esc(timeAgo(fd.lastActivity)) + '</b></div>' +
+        '<div class="fd-row"><span class="label">Battery</span><b class="fd-batt' + battCls + '">' + batt + '</b></div>' +
+        chimeHtml +
+      '</div>';
+  }
+
+  function paintFrontDoor() {
+    if (!V.el) return;
+    var box = V.el.querySelector('.hc-frontdoor');
+    if (box) box.innerHTML = frontDoor();
+  }
+
+  function toggleChime() {
+    var fd = D.frontDoor;
+    if (!fd || !fd.chime || fd.chime.available === false || V.chimeBusy) return;
+    if (!D.controlLive) {
+      App.toast('Front door chime is live-only for now', { icon: 'bell', ms: 2200 });
+      return;
+    }
+    var want = !fd.chime.on;
+    V.chimeBusy = true;
+    fd.chime.on = want;
+    paintFrontDoor();
+    sendControl(fd.chime.entity_id, { on: want }).then(function () {
+      V.chimeBusy = false;
+      paintFrontDoor();
+      App.toast('Front door chime <b>' + (want ? 'on' : 'off') + '</b>', { icon: 'bell', ms: 2000 });
+    }).catch(function () {
+      V.chimeBusy = false;
+      fd.chime.on = !want;
+      paintFrontDoor();
+      App.toast('Couldn’t change the <b>front door chime</b>', { tone: 'error', icon: 'bell' });
+    });
+  }
+
+  function openFrontDoor() {
+    var fd = D.frontDoor;
+    if (!fd || !fd.camera) return;
+    App.cameraSheet({ id: fd.camera.id, name: fd.camera.name, available: fd.camera.available }, V.camAge);
+  }
+
+  function toggleOutside() {
+    var h = D.house;
+    if (!h || !h.outsideLights || h.outsideLights.available === false || V.outsideBusy) return;
+    var id = h.outsideLights.entity_id;
+    var d = dev(id);
+    var want = d ? !d.on : !h.outsideLights.on;
+    if (d) {
+      App.setDevice(id, { on: want }).then(function (ok) {
+        if (ok) App.toast('Outside lights <b>' + (want ? 'on' : 'off') + '</b>', { icon: 'bulb', ms: 2000 });
+      });
+      return;
+    }
+    if (!D.controlLive) return;
+    V.outsideBusy = true;
+    h.outsideLights.on = want;
+    paintHouse();
+    sendControl(id, { on: want }).then(function () {
+      V.outsideBusy = false;
+      paintHouse();
+      App.toast('Outside lights <b>' + (want ? 'on' : 'off') + '</b>', { icon: 'bulb', ms: 2000 });
+    }).catch(function () {
+      V.outsideBusy = false;
+      h.outsideLights.on = !want;
+      paintHouse();
+      App.toast('Couldn’t change the <b>outside lights</b>', { tone: 'error', icon: 'bulb' });
     });
   }
 
@@ -260,6 +607,15 @@
         '<span class="tile-name">' + App.esc(d.name) + '</span>' +
         '<span class="tile-state num">' + lightState + '</span></div>';
     }
+    if (d.type === 'fan') {
+      var fanState = d.available === false ? 'Unavailable' : d.on ? (d.dimmable === false ? 'On' : d.level + '%') : 'Off';
+      var fanFill = d.on ? (d.dimmable === false ? 100 : d.level) : 0;
+      return '<div class="tile tile--fan' + (d.on ? ' is-on' : '') + (d.available === false ? ' is-unavailable' : '') + '" data-dev="' + d.id + '" style="--lvl:' + fanFill + '%">' +
+        '<span class="tile-fill"></span>' + pend +
+        '<span class="tile-icon">' + App.icon('fan', 28) + '</span>' +
+        '<span class="tile-name">' + App.esc(d.name) + '</span>' +
+        '<span class="tile-state num">' + fanState + '</span></div>';
+    }
     if (d.type === 'blind') {
       return '<div class="tile tile--blind' + (d.pos > 0 ? ' is-on' : '') + '" data-dev="' + d.id + '" style="--lvl:' + d.pos + '%">' +
         '<span class="tile-fill"></span>' + pend +
@@ -301,7 +657,7 @@
       : [garageOpen ? 'Garage ' + garage.state : '', unlocked.length ? unlocked.map(function (u) { return App.esc(u.name); }).join(', ') + ' unlocked' : ''].filter(Boolean).join(' · ');
     var m = D.media;
     var mediaSmall = m ? (m.name || (m.room ? m.room + ' speaker' : 'Media')) : 'No media player';
-    var mediaWord = !m ? 'None' : m.playing ? 'Playing' : m.available === false ? 'Offline'
+    var mediaWord = !m ? 'None' : mediaPlaying(m) ? 'Playing' : m.available === false ? 'Offline'
       : m.state === 'off' ? 'Off' : m.state === 'idle' ? 'Idle' : 'Paused';
     return '<button class="sum' + (lights.length ? ' sum--warm' : '') + '" data-sum="lights"><span class="label">Lights</span><b class="num">' + lights.length + '</b><small>on in ' + roomsOn + ' room' + (roomsOn === 1 ? '' : 's') + '</small></button>' +
       '<button class="sum' + (secure ? '' : ' sum--warn') + '" data-sum="security"><span class="label">Security</span><b class="num">' + (secure ? 'Locked' : hasSecurity ? secCount : 'None') + '</b><small>' + (hasSecurity ? secSmall : 'No locks connected') + '</small></button>' +
@@ -317,13 +673,12 @@
   }
 
   function roomCount(room) {
-    var on = D.devices.filter(function (d) { return d.room === room && d.type === 'light' && d.on; }).length;
+    var on = D.devices.filter(function (d) { return d.room === room && (d.type === 'light' || d.type === 'fan') && d.on; }).length;
     return on ? on + ' on' : 'All off';
   }
   function rooms() {
     return D.rooms.map(function (r) {
       var list = D.devices.filter(function (d) { return d.room === r.id; });
-      var on = list.filter(function (d) { return d.type === 'light' && d.on; }).length;
       return '<section class="room"><div class="room-h"><h3 class="serif">' + App.esc(r.name) + '</h3><span class="label" data-room-count="' + r.id + '">' + roomCount(r.id) + '</span></div>' +
         '<div class="tiles">' + list.map(tile).join('') + '</div></section>';
     }).join('');
@@ -340,20 +695,35 @@
     }).join('') + '</div>';
   }
 
+  // Keep an optimistic play/pause state until a snapshot confirms it, or the hold expires.
+  function mediaPlaying(m) {
+    if (!m) return false;
+    var h = V.mediaHold;
+    if (!h) return !!m.playing;
+    if (h.entity_id !== m.entity_id || Date.now() > h.until) { V.mediaHold = null; return !!m.playing; }
+    var stamp = (D.live && D.live.updated) || '';
+    if (h.stamp !== stamp) {
+      h.stamp = stamp;
+      if (!!m.playing === h.playing) { V.mediaHold = null; return !!m.playing; }
+    }
+    return h.playing;
+  }
+
   function media() {
     var m = D.media;
     if (!m) {
       return '<div class="np-text np-text--empty"><span class="label">Media</span><b>' + (D.mediaLive ? 'No media player' : 'Nothing playing') + '</b><span>' + (D.mediaLive ? 'Add a media player in Home Assistant' : '') + '</span></div>';
     }
+    var playing = mediaPlaying(m);
     var art = m.artwork
       ? '<img class="np-art" src="' + App.keyed(m.artwork) + '" alt="">'
       : m.seed
         ? '<img class="np-art" src="' + App.img(m.seed, 160, 160) + '" alt="">'
         : '<span class="np-art np-art--empty">' + App.icon('play', 28) + '</span>';
-    var title = m.title || (m.available === false ? 'Unavailable' : m.playing ? 'Playing' : 'Nothing playing');
+    var title = m.title || (m.available === false ? 'Unavailable' : playing ? 'Playing' : 'Nothing playing');
     return art +
       '<div class="np-text"><span class="label">' + App.esc(m.name || m.room || 'Media') + '</span><b>' + App.esc(title) + '</b><span>' + App.esc(m.artist || '') + '</span></div>' +
-      '<button class="np-btn" data-play aria-label="' + (m.playing ? 'Pause' : 'Play') + '">' + App.icon(m.playing ? 'pause' : 'play', 30) + '</button>';
+      '<button class="np-btn" data-play aria-label="' + (playing ? 'Pause' : 'Play') + '">' + App.icon(playing ? 'pause' : 'play', 30) + '</button>';
   }
 
   // Play/pause: optimistic, then confirm with Home Assistant or revert.
@@ -374,8 +744,9 @@
       App.toast('<b>' + App.esc(m.name) + '</b> cannot play or pause from here', { tone: 'error', icon: 'play' });
       return;
     }
-    var want = !m.playing, before = m.playing;
+    var want = !mediaPlaying(m), before = m.playing;
     m.playing = want;
+    V.mediaHold = { entity_id: m.entity_id, playing: want, until: Date.now() + 15000, stamp: (D.live && D.live.updated) || '' };
     paintPart('.hc-media', media());
     paintPart('.hc-sum', summary());
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -389,9 +760,12 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function () {
+      if (App.refreshAfterAction) App.refreshAfterAction(900);
       App.toast(want ? 'Playing on <b>' + App.esc(m.name) + '</b>' : 'Paused <b>' + App.esc(m.name) + '</b>', { icon: want ? 'play' : 'pause', ms: 2200 });
     }).catch(function () {
-      m.playing = before;
+      V.mediaHold = null;
+      var cur = D.media;
+      if (cur && cur.entity_id === m.entity_id) cur.playing = before;
       paintPart('.hc-media', media());
       paintPart('.hc-sum', summary());
       App.toast('Couldn’t reach <b>' + App.esc(m.name) + '</b> · Home Assistant did not answer', { tone: 'error', icon: 'play' });
@@ -414,7 +788,7 @@
     var c = V.el && V.el.querySelector('[data-room-count="' + d.room + '"]');
     if (c) c.textContent = roomCount(d.room);
   }
-  function paintPart(sel, html) { if (V.el) V.el.querySelector(sel).innerHTML = html; }
+  function paintPart(sel, html) { var el = V.el && V.el.querySelector(sel); if (el) el.innerHTML = html; }
   function syncHomeStatus() {
     if (!D.homeStatus) return;
     var lights = D.devices.filter(function (d) { return d.type === 'light'; });
@@ -429,6 +803,7 @@
   function changed(ids) {
     ids.forEach(paintTile);
     paintPart('.hc-sum', summary());
+    paintHouse();
     syncHomeStatus();
     App.emit('data');
   }
@@ -436,8 +811,28 @@
   function paint() {
     if (!V.el) return;
     var el = V.el;
+    var demo = !D.controlLive;
     el.querySelector('.hc-sum').innerHTML = summary();
-    el.querySelector('.hc-scenes').innerHTML = scenes();
+    var scenesBox = el.querySelector('.hc-scenes');
+    if (scenesBox) {
+      scenesBox.hidden = !demo;
+      if (demo) scenesBox.innerHTML = scenes();
+    }
+    var camsBox = el.querySelector('.hc-cams');
+    if (camsBox) {
+      camsBox.hidden = !demo;
+      if (demo) camsBox.innerHTML = cams();
+    }
+    el.querySelector('.hc-house').hidden = demo;
+    el.querySelector('.hc-routines').hidden = demo;
+    el.querySelector('.hc-safety').hidden = demo;
+    el.querySelector('.hc-alarm').hidden = demo;
+    el.querySelector('.hc-frontdoor').hidden = demo;
+    paintHouse();
+    paintRoutines();
+    paintSafety();
+    paintAlarm();
+    paintFrontDoor();
     var rs = el.querySelector('.hc-rooms'), st = rs.scrollTop;
     rs.innerHTML = rooms();
     rs.scrollTop = st;
@@ -450,7 +845,7 @@
   // Lights + blinds: tap toggles, horizontal drag sets level (whole tile is the slider).
   function sliderTile(t, d) {
     if (d.available === false) return;
-    if (d.type === 'light' && d.dimmable === false) {
+    if ((d.type === 'light' || d.type === 'fan') && d.dimmable === false) {
       t.addEventListener('click', function () {
         if (!V.pending[d.id]) App.setDevice(d.id, { on: !d.on });
       });
@@ -459,7 +854,7 @@
     var sx, startLvl, dragging = false, w;
     t.addEventListener('pointerdown', function (e) {
       sx = e.clientX; dragging = false; w = t.getBoundingClientRect().width;
-      startLvl = d.type === 'light' ? (d.on ? d.level : 0) : d.pos;
+      startLvl = d.type === 'blind' ? d.pos : (d.on ? d.level : 0);
       try { t.setPointerCapture(e.pointerId); } catch (err) {}
     });
     t.addEventListener('pointermove', function (e) {
@@ -470,7 +865,9 @@
       var lvl = Math.max(0, Math.min(100, Math.round(startLvl + dx / w * 100)));
       t.style.setProperty('--lvl', lvl + '%');
       t.classList.toggle('is-on', lvl > 0);
-      t.querySelector('.tile-state').textContent = d.type === 'light' ? (lvl ? lvl + '%' : 'Off') : (lvl === 0 ? 'Closed' : lvl === 100 ? 'Open' : lvl + '% open');
+      t.querySelector('.tile-state').textContent = d.type === 'blind'
+        ? (lvl === 0 ? 'Closed' : lvl === 100 ? 'Open' : lvl + '% open')
+        : (lvl ? lvl + '%' : 'Off');
       t._lvl = lvl;
     });
     t.addEventListener('pointerup', function () {
@@ -480,10 +877,10 @@
       V.scene = null;
       if (dragging) {
         var lvl = t._lvl;
-        if (d.type === 'light') App.setDevice(d.id, lvl ? { on: true, level: lvl } : { on: false });
-        else App.setDevice(d.id, { pos: lvl });
-      } else if (d.type === 'light') App.setDevice(d.id, { on: !d.on, level: d.level || 100 });
-      else App.setDevice(d.id, { pos: d.pos > 0 ? 0 : 100 });
+        if (d.type === 'blind') App.setDevice(d.id, { pos: lvl });
+        else App.setDevice(d.id, lvl ? { on: true, level: lvl } : { on: false });
+      } else if (d.type === 'blind') App.setDevice(d.id, { pos: d.pos > 0 ? 0 : 100 });
+      else App.setDevice(d.id, { on: !d.on, level: d.level || 100 });
     });
     t.addEventListener('pointercancel', function () { sx = null; t.classList.remove('is-drag'); paintTile(d.id); });
   }
@@ -493,7 +890,7 @@
     (function () {
       var d = dev(t.dataset.dev);
       if (!d) return;
-      if (d.type === 'light' || d.type === 'blind') sliderTile(t, d);
+      if (d.type === 'light' || d.type === 'fan' || d.type === 'blind') sliderTile(t, d);
       if (d.type === 'lock') {
         App.hold(t, 1000, {
           enabled: function () { return d.locked; },
@@ -636,6 +1033,15 @@
   function onClick(e) {
     var t;
     if ((t = e.target.closest('[data-pihole]'))) return togglePihole();
+    if ((t = e.target.closest('[data-script]'))) return runRoutine(t.dataset.script, t.dataset.rname);
+    if ((t = e.target.closest('[data-nap]'))) return toggleNap();
+    if ((t = e.target.closest('[data-chime]'))) return toggleChime();
+    if ((t = e.target.closest('[data-fd-cam]'))) return openFrontDoor();
+    if ((t = e.target.closest('[data-house]'))) {
+      if (t.dataset.house === 'locks') return listSheet('security');
+      if (t.dataset.house === 'outside') return toggleOutside();
+      return;
+    }
     if ((t = e.target.closest('[data-scene]'))) return applyScene(t.dataset.scene);
     if ((t = e.target.closest('[data-sum]'))) {
       var k = t.dataset.sum;
@@ -647,29 +1053,33 @@
     if ((t = e.target.closest('[data-cam]'))) return App.cameraSheet(camById(t.dataset.cam));
     if ((t = e.target.closest('[data-play]'))) return togglePlay();
   }
-  // Reload the live snapshots; the demo images do not change.
-  function refreshCams() {
-    App.$$('[data-cam] img', V.el).forEach(function (img) {
-      var c = camById(img.closest('[data-cam]').dataset.cam);
-      if (c) img.src = camSrc(c, 800);
-    });
+  function refreshFrontDoor() {
+    var fd = D.frontDoor;
+    if (!fd || !fd.camera) return;
+    var img = V.el && V.el.querySelector('.fd-cam img');
+    if (img) img.src = camSrc(fd.camera, 800);
     var big = document.querySelector('.cam-big[data-big-cam]');
-    if (big) {
-      var c = camById(big.dataset.bigCam);
-      if (c) big.querySelector('img').src = camSrc(c, 1200);
+    if (big && big.dataset.bigCam === fd.camera.id) {
+      var bimg = big.querySelector('img');
+      if (bimg) bimg.src = camSrc(fd.camera, 1200);
     }
   }
   function camTimer() {
     clearInterval(V.camTimer);
     V.camTimer = setInterval(function () {
       V.camAge = V.camAge >= 20 ? 1 : V.camAge + 1;
-      App.$$('.cam-age', V.el).forEach(function (a) {
-        var c = camById(a.closest('[data-cam]').dataset.cam);
-        a.textContent = c && c.available === false ? 'Unavailable' : V.camAge + 's ago';
-      });
+      var age = V.el && V.el.querySelector('.fd-age');
+      if (age) age.textContent = V.camAge ? V.camAge + 's ago' : 'Live';
+      if (!D.controlLive) {
+        App.$$('.cam-age', V.el).forEach(function (a) { a.textContent = V.camAge + 's ago'; });
+      }
       var old = document.querySelector('.cam-old');
       if (old) old.textContent = 'Snapshot · ' + V.camAge + 's ago';
-      if (D.camerasLive && V.camAge === 1) refreshCams();
+      if (D.camerasLive && V.camAge === 1) refreshFrontDoor();
+      var last = V.el && V.el.querySelector('.fd-last');
+      if (last && D.frontDoor) last.textContent = timeAgo(D.frontDoor.lastActivity);
+      var nap = V.el && V.el.querySelector('.nap-sub');
+      if (nap && D.napTimer && !V.scriptBusy[D.napTimer.script]) nap.textContent = napLabel();
     }, 1000);
   }
 
@@ -683,14 +1093,14 @@
     }
     var stale = D.live && D.live.source === 'stale';
     var liveBits = [];
-    if (D.controlLive) liveBits.push('lights and lock');
-    if (D.camerasLive) liveBits.push('cameras');
+    if (D.controlLive) liveBits.push('home controls');
+    if (D.camerasLive) liveBits.push('front door');
     if (D.mediaLive) liveBits.push('media');
     note.textContent = !liveBits.length
       ? 'Demo controls · not connected to Home Assistant yet'
       : stale
         ? 'Live data is stale · reconnecting'
-        : 'Live: ' + liveBits.join(', ') + (D.controlLive ? ' · scenes are demo' : '');
+        : 'Live: ' + liveBits.join(', ');
   }
   App.on('data', updateNote);
 
@@ -699,14 +1109,13 @@
       if (!V.el) {
         V.el = el;
         el.innerHTML = '<div class="hc">' +
-          '<div class="hc-left"><div class="hc-sum"></div><div class="hc-pihole" hidden></div><div class="hc-scenes"></div><div class="hc-rooms"></div></div>' +
-          '<div class="hc-right"><div class="hc-cams"></div><div class="hc-media card"></div></div>' +
+          '<div class="hc-left"><div class="hc-sum"></div><div class="hc-house"></div><div class="hc-pihole" hidden></div><div class="hc-scenes"></div><div class="hc-routines"></div><div class="hc-safety card"></div><div class="hc-rooms"></div></div>' +
+          '<div class="hc-right"><div class="hc-cams"></div><div class="hc-alarm card"></div><div class="hc-frontdoor card"></div><div class="hc-media card"></div></div>' +
           '</div>';
         el.addEventListener('click', onClick);
       }
       updateNote();
       V.camAge = 0;
-      el.querySelector('.hc-cams').innerHTML = cams();
       paint();
       camTimer();
       startPihole();

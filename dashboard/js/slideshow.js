@@ -46,6 +46,14 @@
     };
   };
 
+  // Stable identity for a photo across the Today tile and the Photos view.
+  App.photoKey = function (p) {
+    if (!p) return '';
+    if (p.src) return 'src:' + p.src;
+    if (p.seed) return 'seed:' + p.seed;
+    return 'id:' + (p.id || '');
+  };
+
   function shuffle(a) {
     for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)), t = a[i]; a[i] = a[j]; a[j] = t; }
     return a;
@@ -226,4 +234,21 @@
   };
   S.start = function () { if (!this.current) this.next(); else this.restart(); };
   S.stop = function () { clearInterval(this.timer); this.timer = null; };
+  // Open one specific photo in the Photos view. It shows alone in the cover layout,
+  // and comes out of the queue so the next slide is not the same picture again.
+  S.showPhoto = function (p) {
+    if (!p) return false;
+    var key = App.photoKey(p);
+    var photo = D.photos.filter(function (x) { return App.photoKey(x) === key; })[0] || p;
+    if (!this.queue.length) this.refill();
+    this.queue = this.queue.filter(function (x) { return App.photoKey(x) !== key; });
+    this.future = [];
+    if (this.current && App.photoKey(this.current.photos[0]) !== key) {
+      this.history.push(this.current);
+      if (this.history.length > MAX_HISTORY) this.history.shift();
+    }
+    this.render({ layout: 'cover', photos: [photo] });
+    this.restart();
+    return true;
+  };
 })();

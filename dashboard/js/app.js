@@ -197,15 +197,17 @@
     opts = opts || {};
     // A live page must not build a view before its first snapshot.
     if (!started && document.documentElement.getAttribute('data-homehq-service') === '1') return;
+    var prev = App.current;
     if (!App.views[name]) name = 'home';
-    if (App.current && App.current !== name && App.views[App.current].hide) App.views[App.current].hide();
+    if (prev && prev !== name && App.views[prev].hide) App.views[prev].hide();
     App.$$('.view').forEach(function (v) { v.classList.toggle('is-active', v.dataset.view === name); });
     App.$$('.rail-item').forEach(function (b) { b.classList.toggle('is-active', b.dataset.go === name); });
     App.current = name;
     var view = App.views[name];
     if (!view._built || view._dirty || opts.rerender || (view.minutely && view._min !== minuteKey())) build(name, opts);
-    else if (view.resume) view.resume($('#view-' + name));
+    else if (view.resume) view.resume($('#view-' + name), opts);
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+    App.emit('navigate', { name: name, prev: prev });
   };
   // Build a hidden view and lay it out now (cached by content-visibility; no paint happens).
   function prebuild(name) {
@@ -288,6 +290,84 @@
     return { x: (r.left + r.width / 2 - stage.left) / k, y: (r.top + r.height / 2 - stage.top) / k };
   };
 
+  // ------------------------------------------------------------ swipe
+  // Horizontal drag for touch, mouse and pen. Touch Events drive fingers so a canceled
+  // pointer stream does not lose the swipe; Pointer Events drive mouse and pen. Track
+  // one contact only: an extra finger (or a noisy touch panel) must not cancel the first
+  // finger. Call consumedClick() at the start of the element's click handler so the
+  // click after a drag does not count as a tap.
+  App.swipe = function (el, onSwipe) {
+    var drag = null, swipeClick = false;
+    function start(id, x, y) { drag = { id: id, x: x, y: y, lx: x, ly: y }; }
+    function move(id, x, y) {
+      if (!drag || drag.id !== id) return;
+      drag.lx = x; drag.ly = y;
+    }
+    function finish(cancelled) {
+      var d = drag;
+      drag = null;
+      if (!d) return;
+      var dx = d.lx - d.x, dy = d.ly - d.y;
+      // A browser cancel after a clear horizontal move still counts. A normal lift
+      // needs a longer drag so a tap with a little finger movement is still a tap.
+      var min = cancelled ? 12 : 45;
+      if (Math.abs(dx) < min || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+      swipeClick = true;
+      onSwipe(dx < 0 ? 1 : -1);
+    }
+    function findTouch(list, id) {
+      for (var i = 0; i < list.length; i++) if (list[i].identifier === id) return list[i];
+      return null;
+    }
+    el.addEventListener('touchstart', function (e) {
+      swipeClick = false;
+      if (e.touches.length > 1) return; // an extra finger: keep the first drag
+      var t = e.changedTouches[0];
+      if (t) start(t.identifier, t.clientX, t.clientY);
+    }, { passive: true });
+    el.addEventListener('touchmove', function (e) {
+      if (!drag) return;
+      var t = findTouch(e.touches, drag.id);
+      if (!t) return;
+      move(drag.id, t.clientX, t.clientY);
+      var dx = drag.lx - drag.x, dy = drag.ly - drag.y;
+      if (Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy) && e.cancelable) e.preventDefault();
+    }, { passive: false });
+    function touchEnd(e) {
+      if (!drag) return;
+      if (e.type === 'touchcancel') { finish(true); return; }
+      var t = findTouch(e.changedTouches, drag.id);
+      if (!t) return;
+      move(drag.id, t.clientX, t.clientY);
+      finish(false);
+    }
+    el.addEventListener('touchend', touchEnd, { passive: true });
+    el.addEventListener('touchcancel', touchEnd, { passive: true });
+
+    // Mouse and pen use Pointer Events. Touch is skipped here so a gesture runs once.
+    el.addEventListener('pointerdown', function (e) {
+      if (e.pointerType === 'touch' || e.isPrimary === false) return;
+      swipeClick = false;
+      start(e.pointerId, e.clientX, e.clientY);
+    });
+    el.addEventListener('pointermove', function (e) {
+      if (e.pointerType === 'touch') return;
+      move(e.pointerId, e.clientX, e.clientY);
+    });
+    function pointerEnd(e) {
+      if (e.pointerType === 'touch' || !drag || e.pointerId !== drag.id) return;
+      if (e.type === 'pointerup') move(e.pointerId, e.clientX, e.clientY);
+      finish(e.type === 'pointercancel');
+    }
+    // Listen on window so a mouse drag that ends outside the element still completes.
+    window.addEventListener('pointerup', pointerEnd);
+    window.addEventListener('pointercancel', pointerEnd);
+    return {
+      consumedClick: function () { var s = swipeClick; swipeClick = false; return s; },
+      reset: function () { drag = null; swipeClick = false; }
+    };
+  };
+
   // ------------------------------------------------------------ press-and-hold
   App.hold = function (el, ms, cb) {
     var t = null;
@@ -310,10 +390,13 @@
 
   // ------------------------------------------------------------ modes: day / ambient / night
   App.setMode = function (m) {
+    var prev = App.mode;
     var stage = $('#stage');
     App.mode = m;
     stage.dataset.mode = m;
     App.emit('mode', m);
+    // Waking from the screensaver or night screen is a good time to refresh live data.
+    if ((m === 'day' || m === 'nightdash') && (prev === 'ambient' || prev === 'night' || prev === 'nightdash')) App.emit('wake');
   };
 
   // ------------------------------------------------------------ idle

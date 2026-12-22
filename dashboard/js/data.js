@@ -1,4 +1,5 @@
 // Mock data for the prototype. Everything is relative to "today" so the demo always looks current.
+import { CATALOG as catalog, USUALS as usuals } from './shopping-shared.js';
 window.DATA = (function () {
   var base = new Date();
   base.setHours(0, 0, 0, 0);
@@ -194,25 +195,6 @@ window.DATA = (function () {
     g('Butter', 'Dairy & Eggs', 1, 'grocer', true),
     g('Tortillas', 'Bakery', 1, 'grocer', true)
   ];
-  var catalog = [
-    ['Apples', 'Produce'], ['Avocados', 'Produce'], ['Bananas', 'Produce'], ['Baby spinach', 'Produce'], ['Blueberries', 'Produce'],
-    ['Broccoli', 'Produce'], ['Carrots', 'Produce'], ['Cucumber', 'Produce'], ['Garlic', 'Produce'], ['Grapes', 'Produce'],
-    ['Lemons', 'Produce'], ['Limes', 'Produce'], ['Onions', 'Produce'], ['Potatoes', 'Produce'], ['Strawberries', 'Produce'],
-    ['Tomatoes', 'Produce'], ['Bread', 'Bakery'], ['Bagels', 'Bakery'], ['Croissants', 'Bakery'], ['Sourdough loaf', 'Bakery'],
-    ['Tortillas', 'Bakery'], ['Hamburger buns', 'Bakery'], ['Bacon', 'Meat & Fish'], ['Chicken breasts', 'Meat & Fish'],
-    ['Chicken thighs', 'Meat & Fish'], ['Ground beef', 'Meat & Fish'], ['Salmon fillets', 'Meat & Fish'], ['Shrimp', 'Meat & Fish'],
-    ['Butter', 'Dairy & Eggs'], ['Cheddar', 'Dairy & Eggs'], ['Cream cheese', 'Dairy & Eggs'], ['Eggs', 'Dairy & Eggs'],
-    ['Greek yogurt', 'Dairy & Eggs'], ['Milk 2%', 'Dairy & Eggs'], ['Oat milk', 'Dairy & Eggs'], ['Parmesan', 'Dairy & Eggs'],
-    ['Black beans', 'Pantry'], ['Cereal', 'Pantry'], ['Coffee beans', 'Pantry'], ['Flour', 'Pantry'], ['Honey', 'Pantry'],
-    ['Maple syrup', 'Pantry'], ['Olive oil', 'Pantry'], ['Pasta sauce', 'Pantry'], ['Peanut butter', 'Pantry'], ['Rice', 'Pantry'],
-    ['Rigatoni', 'Pantry'], ['Spaghetti', 'Pantry'], ['Sugar', 'Pantry'], ['Tea', 'Pantry'], ['Frozen peas', 'Frozen'],
-    ['Frozen berries', 'Frozen'], ['Ice cream', 'Frozen'], ['Pizza', 'Frozen'], ['Waffles', 'Frozen'], ['Chips', 'Snacks'],
-    ['Crackers', 'Snacks'], ['Dark chocolate', 'Snacks'], ['Goldfish crackers', 'Snacks'], ['Granola bars', 'Snacks'],
-    ['Popcorn', 'Snacks'], ['Dish soap', 'Household'], ['Dishwasher pods', 'Household'], ['Garbage bags', 'Household'],
-    ['Laundry detergent', 'Household'], ['Paper towels', 'Household'], ['Toilet paper', 'Household'], ['Toothpaste', 'Household']
-  ];
-  var usuals = ['Milk 2%', 'Eggs', 'Bananas', 'Bread', 'Apples', 'Coffee beans', 'Greek yogurt', 'Cheddar', 'Butter', 'Baby spinach', 'Chicken thighs', 'Paper towels'];
-
   // ---------------------------------------------------------------- home control
   var rooms = [
     { id: 'kitchen', name: 'Kitchen' },
@@ -243,10 +225,32 @@ window.DATA = (function () {
     { id: 'y-flood', room: 'yard', type: 'light', name: 'Floodlight', on: false, level: 100 }
   ];
   var media = { room: 'Kitchen', title: 'Harvest Moon', artist: 'Neil Young', playing: true, volume: 35, seed: 'harvest-vinyl' };
+  var mediaPlayers = [
+    {
+      entity_id: 'media_player.living_room_tv', name: 'Living Room TV', remote: 'remote.living_room_tv', remoteAvailable: true,
+      state: 'playing', playing: true, title: 'Harvest Moon', artist: 'Neil Young', appName: 'YouTube', source: 'YouTube',
+      sources: ['Home', 'AV', 'Apple TV', 'Backdrops', 'Hulu', 'Live TV', 'Netflix', 'Nintendo Switch', 'Peacock TV',
+        'Plex - Free Movies & TV', 'Prime Video', 'SHIELD', 'Streaming box', 'Yippee TV: Christian Streaming', 'YouTube', 'YouTube TV'],
+      volume: 35, muted: false, available: true, artwork: '', seed: 'harvest-vinyl',
+      canPlayPause: true, canSetVolume: false, canStepVolume: true, canMute: true,
+      canTurnOn: true, canTurnOff: true, canSelectSource: true
+    },
+    {
+      entity_id: 'media_player.shield_2', name: 'Living Room Shield', remote: '', remoteAvailable: false,
+      state: 'idle', playing: false, title: 'Plex', artist: 'Ready to play', appName: 'Plex', source: '', sources: [],
+      volume: 20, muted: false, available: true, artwork: '', seed: 'driveway-maple',
+      canPlayPause: true, canSetVolume: true, canStepVolume: false, canMute: true,
+      canTurnOn: true, canTurnOff: true, canSelectSource: false
+    }
+  ];
   var cameras = [
     { id: 'c-front', name: 'Front Porch', seed: 'porch-steps' },
-    { id: 'c-drive', name: 'Driveway', seed: 'driveway-maple' },
-    { id: 'c-yard', name: 'Backyard', seed: 'garden-yard' }
+    { id: 'c-garage', name: 'Garage', seed: 'driveway-maple', featured: true },
+    { id: 'c-living', name: 'Living Room', seed: 'living-room' },
+    { id: 'c-kitchen', name: 'Kitchen', seed: 'garden-yard' },
+    { id: 'c-hall', name: 'Hallway', seed: 'hallway' },
+    { id: 'c-base', name: 'Basement', seed: 'basement' },
+    { id: 'c-alcove', name: 'Upstairs Alcove', seed: 'upstairs-alcove' }
   ];
   var scenes = [
     { id: 'morning', name: 'Morning', icon: 'sunrise', set: { 'k-pend': 100, 'k-under': 80, 'l-blinds': 100, 'l-lamp': 0, 'u-hall': 60 } },
@@ -296,8 +300,9 @@ window.DATA = (function () {
     events: events, busyExtras: busyExtras,
     routines: routines, chores: chores, stars: stars, week: week,
     stores: stores, catOrder: catOrder, groceries: groceries, catalog: catalog, usuals: usuals,
-    rooms: rooms, devices: devices, media: media, cameras: cameras, scenes: scenes,
+    rooms: rooms, devices: devices, media: media, mediaPlayers: mediaPlayers, cameras: cameras, scenes: scenes,
     weather: weather, photos: photos,
+    dinner: { configured: true, meal: 'Lemon chicken', rawTitle: 'Dinner: Lemon chicken', allDay: true },
     _gid: function () { return 'g' + (++gid); },
     _eid: function () { return 'e' + (++n); }
   };

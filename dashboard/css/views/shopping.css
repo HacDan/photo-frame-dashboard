@@ -4,6 +4,7 @@
 .s-head h1 { font-size: 64px; line-height: .95; }
 .s-count { margin-right: auto; font-size: 22px; color: var(--mute); padding-top: 22px; }
 .s-count .num { font-size: 34px; color: var(--ink); }
+.s-stores[hidden] { display: none; }
 
 .s-list { min-height: 0; overflow-y: auto; padding-bottom: 110px; }
 .s-cat { margin-bottom: 14px; }
@@ -27,6 +28,7 @@
 .s-qty { display: flex; align-items: center; background: var(--paper-2); border-radius: 999px; margin-left: 4px; }
 .s-qty button { width: 60px; height: 60px; display: grid; place-items: center; border-radius: 50%; }
 .s-qty button:active { background: var(--line); }
+.s-qty button:disabled { opacity: .35; }
 .s-qty .num { min-width: 26px; text-align: center; font-size: 26px; }
 .s-row.is-checking .s-box { background: var(--ink); color: var(--paper); box-shadow: none; transform: scale(1.12); }
 .s-row.is-checking .s-name b { color: var(--mute); text-decoration: line-through; text-decoration-thickness: 3px; }

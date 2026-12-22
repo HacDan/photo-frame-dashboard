@@ -1,7 +1,7 @@
 // Photos: full-bleed editorial slideshow with layout modes.
 (function () {
   'use strict';
-  var D = window.DATA, V = { el: null, show: null, layout: 'auto', loud: false, swipeClick: false, drag: null };
+  var D = window.DATA, V = { el: null, show: null, layout: 'auto', loud: false, swipe: null };
   var LAYOUTS = [['auto', 'Auto'], ['cover', 'Cover'], ['pair', 'Pair'], ['collage', 'Collage'], ['polaroid', 'Polaroid']];
 
   function heart() {
@@ -11,8 +11,20 @@
     b.querySelector('span').textContent = on ? 'Favourite' : 'Favourite';
   }
 
+  // Open one photo from the Today tile. It uses the single-photo cover layout,
+  // so keep the layout picker in step instead of leaving Pair or Collage selected.
+  function openPhoto(opts) {
+    if (!(opts && opts.photo) || !V.show) return false;
+    V.layout = 'cover';
+    V.show.o.layout = 'cover';
+    App.$$('[data-layout]', V.el).forEach(function (b) {
+      b.classList.toggle('is-on', b.dataset.layout === 'cover');
+    });
+    return V.show.showPhoto(opts.photo);
+  }
+
   App.register('photos', {
-    show: function (el) {
+    show: function (el, opts) {
       if (!V.el) {
         V.el = el;
         el.innerHTML = '<div class="photos">' +
@@ -29,10 +41,13 @@
           '  <button class="ph-btn" data-next>' + App.icon('right', 30) + '</button>' +
           '</div></div>';
         V.show = new App.Slideshow(el.querySelector('.ph-stage'), { layout: V.layout, interval: 15000, nav: true, onChange: function () { setTimeout(heart); } });
+        // A horizontal drag anywhere on this page moves through the photos already shown.
+        // Taps still work, and the click that follows a swipe is ignored.
+        V.swipe = App.swipe(el, function (dir) {
+          if (dir > 0) V.show.next(); else V.show.prev();
+        });
         el.addEventListener('click', function (e) {
-          // The browser sends one click after a swipe. Ignore that click, but a real
-          // tap starts with a pointerdown and clears the flag, so its click still works.
-          if (V.swipeClick) { V.swipeClick = false; return; }
+          if (V.swipe.consumedClick()) return;
           var t = e.target.closest('button');
           if (!t) return;
           if (t.hasAttribute('data-next')) V.show.next();
@@ -51,31 +66,12 @@
             App.toast(p.fav ? 'Added to favourites · it’ll show up more often' : 'Removed from favourites', { icon: 'heart', ms: 2500 });
           }
         });
-
-        // A horizontal drag moves through the photos already shown. Taps on the edge
-        // zones still work, and the click that follows a swipe is ignored.
-        el.addEventListener('pointerdown', function (e) {
-          V.swipeClick = false;
-          if (e.target.closest('.ph-top, .ph-bottom')) return;
-          if (V.drag) { V.drag = null; return; } // a second finger: not a swipe
-          V.drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
-        });
-        function endDrag(e) {
-          if (!V.drag || e.pointerId !== V.drag.id) return;
-          var d = V.drag;
-          V.drag = null;
-          if (e.type === 'pointercancel') return;
-          var dx = e.clientX - d.x, dy = e.clientY - d.y;
-          if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
-          V.swipeClick = true;
-          if (dx < 0) V.show.next(); else V.show.prev();
-        }
-        el.addEventListener('pointerup', endDrag);
-        el.addEventListener('pointercancel', endDrag);
       }
-      V.show.start();
+      if (!openPhoto(opts)) V.show.start();
     },
-    resume: function () { V.show.start(); },
-    hide: function () { if (V.show) V.show.stop(); V.drag = null; V.swipeClick = false; }
+    resume: function (el, opts) {
+      if (!openPhoto(opts)) V.show.start();
+    },
+    hide: function () { if (V.show) V.show.stop(); if (V.swipe) V.swipe.reset(); }
   });
 })();

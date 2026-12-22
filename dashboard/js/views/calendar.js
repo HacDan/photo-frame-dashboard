@@ -3,8 +3,16 @@
   'use strict';
   var D = window.DATA;
   var PX = 72, START = 6, END = 23; // 72px per hour, 6 AM → 11 PM
-  var V = { mode: 'day', date: null, el: null, scroll: null };
-  var MODES = [['day', 'Today'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month']];
+  var V = { mode: 'day', date: null, el: null, scroll: null, swipe: null };
+  var MODES = [['day', 'Today'], ['upcoming', 'Upcoming'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month']];
+
+  function colorStyle(hex) {
+    var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || '');
+    if (!m) return App.pstyle(App.family);
+    var r = parseInt(m[1], 16), g = parseInt(m[2], 16), b = parseInt(m[3], 16);
+    var lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    return '--c:' + hex + ';--c-rgb:' + r + ' ' + g + ' ' + b + ';--c-ink:' + (lum > 0.5 ? '#111111' : '#FFFFFF');
+  }
 
   function y(d) { return ((d.getHours() + d.getMinutes() / 60) - START) * PX; }
   function clampTop(e, day) {
@@ -44,12 +52,12 @@
   function evBlock(e, style, opts) {
     opts = opts || {};
     var now = App.now();
-    var p = opts.color || App.evColor(e);
+    var p = opts.color || eventColor(e);
     var mins = (e.end - e.start) / 60000;
     var cls = 'ev' + (e.end <= now ? ' is-past' : '') + (e.start <= now && e.end > now ? ' is-now' : '') + (mins < 45 ? ' is-short' : '') + (App.isFamily(e) ? ' is-family' : '') + (opts.half ? ' is-half' : '');
     var others = opts.lane ? e.people.filter(function (id) { return id !== opts.lane; }) : (e.people.length > 1 && !App.isFamily(e) ? e.people : []);
     var travel = e.travel ? '<span class="ev-travel" style="height:' + (e.travel * PX / 60) + 'px"></span>' : '';
-    return '<button class="' + cls + '" data-ev="' + e.id + '" style="' + App.pstyle(p) + ';' + style + '">' + travel +
+    return '<button class="' + cls + '" data-ev="' + e.id + '" style="' + colorStyle(p) + ';' + style + '">' + travel +
       '<span class="ev-title">' + App.esc(e.title) + '</span>' +
       '<span class="ev-meta">' + App.fmt.range(e.start, e.end) + (e.travel ? ' · <b>' + App.icon('car', 16) + 'Leave ' + App.fmt.time(App.leaveBy(e), false) + '</b>' : '') + '</span>' +
       (others.length && !App.isFamily(e) ? '<span class="ev-with">' + App.dots(others, 14) + '</span>' : '') +
@@ -93,7 +101,7 @@
       var idx = D.people.map(function (p) { return p.id; }).indexOf(e.people[0]);
       var col = fam2 ? '1 / -1' : (idx + 1) + ' / span 1';
       var s = App.dayStart(day), spanDays = Math.round((e.end - e.start) / 864e5), dayN = Math.round((s - e.start) / 864e5) + 1;
-      return '<button class="ad' + (e.start < s ? ' ad--cont' : '') + '" data-ev="' + e.id + '" style="grid-column:' + col + ';' + App.pstyle(App.evColor(e)) + '">' +
+      return '<button class="ad' + (e.start < s ? ' ad--cont' : '') + '" data-ev="' + e.id + '" style="grid-column:' + col + ';' + eventStyle(e) + '">' +
         (e.start < s ? App.icon('left', 16) : '') + App.esc(e.title) + (spanDays > 1 ? ' <small>Day ' + dayN + ' of ' + spanDays + '</small>' : '') + '</button>';
     }).join('') + '</div></div>' : '';
     var grid = '<div class="grid-scroll"><div class="grid" style="height:' + (END - START) * PX + 'px">' +
@@ -127,7 +135,7 @@
       var list = App.events().filter(function (e) { return e.allDay && e.start < s3 && e.end > s0; });
       ad = '<div class="allday"><div class="gutter label">All day</div><div class="allday-grid allday-grid--3">' + list.map(function (e) {
         var a = Math.max(0, Math.round((e.start - s0) / 864e5)), b = Math.min(3, Math.round((e.end - s0) / 864e5));
-        return '<button class="ad' + (e.start < s0 ? ' ad--cont' : '') + '" data-ev="' + e.id + '" style="grid-column:' + (a + 1) + ' / ' + (b + 1) + ';' + App.pstyle(App.evColor(e)) + '">' +
+        return '<button class="ad' + (e.start < s0 ? ' ad--cont' : '') + '" data-ev="' + e.id + '" style="grid-column:' + (a + 1) + ' / ' + (b + 1) + ';' + eventStyle(e) + '">' +
           (e.start < s0 ? App.icon('left', 16) : '') + App.esc(e.title) + (e.end > s3 ? App.icon('right', 16) : '') + '</button>';
       }).join('') + '</div></div>';
     }
@@ -152,9 +160,9 @@
       var ad = App.allDayOn(d), list = App.timedOn(d), max = 7 - ad.length, more = list.length - max;
       return '<div class="wk-col' + (today ? ' is-today' : '') + '" data-day="' + (+d) + '">' +
         '<div class="wk-head"><b>' + App.fmt.dayShort(d) + '</b><span class="num">' + d.getDate() + '</span></div>' +
-        ad.map(function (e) { return '<button class="wk-ad" data-ev="' + e.id + '" style="' + App.pstyle(App.evColor(e)) + '">' + App.esc(e.title) + '</button>'; }).join('') +
+        ad.map(function (e) { return '<button class="wk-ad" data-ev="' + e.id + '" style="' + eventStyle(e) + '">' + App.esc(e.title) + '</button>'; }).join('') +
         list.slice(0, max).map(function (e) {
-          return '<button class="wk-ev' + (e.end <= now ? ' is-past' : '') + '" data-ev="' + e.id + '" style="' + App.pstyle(App.evColor(e)) + '">' +
+          return '<button class="wk-ev' + (e.end <= now ? ' is-past' : '') + '" data-ev="' + e.id + '" style="' + eventStyle(e) + '">' +
             '<span class="wk-t">' + App.fmt.time(e.start, false) + '</span><span class="wk-n">' + App.esc(e.title) + '</span></button>';
         }).join('') +
         (more > 0 ? '<button class="wk-more" data-day="' + (+d) + '">+' + more + ' more</button>' : '') +
@@ -172,7 +180,7 @@
     for (var i = 0; i < 42; i++) {
       var d = App.addDays(start, i);
       var evs = App.allDayOn(d).concat(App.timedOn(d));
-      var dots = evs.slice(0, 5).map(function (e) { return '<i style="' + App.pstyle(App.evColor(e)) + '"></i>'; }).join('');
+      var dots = evs.slice(0, 5).map(function (e) { return '<i style="' + eventStyle(e) + '"></i>'; }).join('');
       cells += '<button class="mo-cell' + (d.getMonth() !== first.getMonth() ? ' is-out' : '') + (App.sameDay(d, now) ? ' is-today' : '') + '" data-day="' + (+d) + '">' +
         '<span class="num">' + d.getDate() + '</span><span class="mo-dots">' + dots + (evs.length > 5 ? '<em>+' + (evs.length - 5) + '</em>' : '') + '</span></button>';
     }
@@ -180,9 +188,46 @@
       '<div class="mo-grid">' + cells + '</div></div>';
   }
 
+  // ------------------------------------------------------------ upcoming (next 7 days)
+  function eventColor(e) {
+    return /^#[0-9a-f]{6}$/i.test(e.calendarColor || '') ? e.calendarColor : App.evColor(e).color;
+  }
+  function eventStyle(e) { return colorStyle(eventColor(e)); }
+  function upcomingRow(e) {
+    return '<button class="cal-up-ev" data-ev="' + App.esc(e.id) + '" style="--c:' + App.esc(eventColor(e)) + '">' +
+      '<span class="cal-up-time">' + (e.allDay ? 'All day' : App.fmt.time(e.start)) + '</span>' +
+      '<span class="cal-up-main"><b>' + App.esc(e.title) + '</b>' +
+      (e.calendarName ? '<small>' + App.esc(e.calendarName) + '</small>' : '') + '</span>' +
+      '<span class="cal-up-dot"></span></button>';
+  }
+  function upcomingView() {
+    var now = App.now(), start = App.dayStart(now), end = App.addDays(start, 7);
+    var groups = [];
+    for (var i = 0; i < 7; i++) groups.push({ day: App.addDays(start, i), events: [] });
+    App.events().filter(function (e) { return e.end > now && e.start < end; }).forEach(function (e) {
+      groups.forEach(function (g) {
+        var gs = App.dayStart(g.day), ge = App.addDays(gs, 1);
+        if (e.start < ge && e.end > gs) g.events.push(e);
+      });
+    });
+    groups.forEach(function (g) {
+      g.events.sort(function (a, b) {
+        return (a.allDay ? 0 : 1) - (b.allDay ? 0 : 1) || a.start - b.start || a.end - b.end;
+      });
+    });
+    var html = groups.filter(function (g) { return g.events.length; }).map(function (g) {
+      var d = g.day;
+      var rel = App.sameDay(d, now) ? 'Today' : App.sameDay(d, App.addDays(now, 1)) ? 'Tomorrow' : App.fmt.day(d);
+      return '<section class="cal-up-day"><header class="cal-up-head"><b>' + rel + '</b><span class="label">' + App.fmt.monthShort(d) + ' ' + d.getDate() + '</span></header>' +
+        '<div class="cal-up-list">' + g.events.map(upcomingRow).join('') + '</div></section>';
+    }).join('');
+    return '<div class="cal-upcoming">' + (html || '<div class="cal-up-empty serif">Nothing in the next 7 days.<br><i>Time to rest.</i></div>') + '</div>';
+  }
+
   // ------------------------------------------------------------ header
   function title() {
     var d = V.date, now = App.now();
+    if (V.mode === 'upcoming') return { k: 'Next 7 days', t: 'Upcoming' };
     if (V.mode === 'day') return { k: App.fmt.month(d) + ' ' + d.getFullYear() + (App.sameDay(d, now) ? ' · Today' : ' · ' + App.fmt.rel(d)), t: App.fmt.day(d) + ' <i>' + d.getDate() + '</i>' };
     if (V.mode === '3day') { var e = App.addDays(d, 2); return { k: App.fmt.month(d) + ' ' + d.getFullYear(), t: App.fmt.dayShort(d) + ' ' + d.getDate() + ' <i>–</i> ' + App.fmt.dayShort(e) + ' ' + e.getDate() }; }
     if (V.mode === 'week') { var w = App.addDays(d, 6); return { k: 'Next 7 days', t: App.fmt.monthShort(d) + ' ' + d.getDate() + ' <i>–</i> ' + App.fmt.monthShort(w) + ' ' + w.getDate() }; }
@@ -190,19 +235,20 @@
   }
   function header() {
     var t = title();
+    var upcoming = V.mode === 'upcoming';
     var isToday = V.mode === 'month' ? (V.date.getMonth() === App.now().getMonth()) : App.sameDay(V.date, App.now());
-    return '<header class="cal-head">' +
-      '<button class="icon-btn" data-nav="-1" aria-label="Previous">' + App.icon('left', 24) + '</button>' +
+    return '<header class="cal-head' + (upcoming ? ' cal-head--upcoming' : '') + '">' +
+      (upcoming ? '' : '<button class="icon-btn" data-nav="-1" aria-label="Previous">' + App.icon('left', 24) + '</button>') +
       '<div class="cal-title"><div class="serif">' + t.t + '</div><div class="label">' + t.k + '</div></div>' +
-      '<button class="icon-btn" data-nav="1" aria-label="Next">' + App.icon('right', 24) + '</button>' +
-      '<button class="btn btn--ghost' + (isToday ? ' is-hidden' : '') + '" data-today>Today</button>' +
+      (upcoming ? '' : '<button class="icon-btn" data-nav="1" aria-label="Next">' + App.icon('right', 24) + '</button>' +
+        '<button class="btn btn--ghost' + (isToday ? ' is-hidden' : '') + '" data-today>Today</button>') +
       '<div class="seg">' + MODES.map(function (m) { return '<button class="' + (V.mode === m[0] ? 'is-on' : '') + '" data-mode="' + m[0] + '">' + m[1] + '</button>'; }).join('') + '</div>' +
-      '<button class="fab" data-add aria-label="Add event">' + App.icon('plus', 26) + '</button>' +
+      (upcoming || D.live ? '' : '<button class="fab" data-add aria-label="Add event">' + App.icon('plus', 26) + '</button>') +
       '</header>';
   }
 
   function render() {
-    var body = { day: dayView, '3day': threeDay, week: weekView, month: monthView }[V.mode]();
+    var body = { day: dayView, upcoming: upcomingView, '3day': threeDay, week: weekView, month: monthView }[V.mode]();
     V.el.innerHTML = '<div class="cal cal--' + V.mode + '">' + header() + '<div class="cal-body">' + body + '</div></div>';
     var sc = V.el.querySelector('.grid-scroll');
     if (sc) {
@@ -225,6 +271,7 @@
   }
 
   function nav(dir) {
+    if (V.mode === 'upcoming') return;
     if (V.mode === 'month') V.date = new Date(V.date.getFullYear(), V.date.getMonth() + dir, 1);
     else V.date = App.addDays(V.date, dir * ({ day: 1, '3day': 3, week: 7 }[V.mode]));
     V.scroll = null;
@@ -232,6 +279,7 @@
   }
 
   function onClick(e) {
+    if (V.swipe && V.swipe.consumedClick()) return;
     var t;
     if ((t = e.target.closest('[data-ev]'))) return App.eventSheet(App.findEvent(t.dataset.ev));
     if ((t = e.target.closest('[data-more]'))) return moreSheet(t.dataset.more.split(','));
@@ -249,31 +297,20 @@
       return render();
     }
     if ((t = e.target.closest('[data-day]'))) { V.mode = 'day'; V.date = new Date(+t.dataset.day); V.scroll = null; return render(); }
-    if ((t = e.target.closest('[data-add]'))) return addSheet();
-  }
-
-  // Swipe left/right to change day (the only swipe gesture in the app)
-  function swipe(el) {
-    var sx, sy, st;
-    el.addEventListener('pointerdown', function (e) { sx = e.clientX; sy = e.clientY; st = Date.now(); });
-    el.addEventListener('pointerup', function (e) {
-      if (sx == null) return;
-      var dx = e.clientX - sx, dy = e.clientY - sy;
-      sx = null;
-      if (Math.abs(dx) > 90 && Math.abs(dy) < 60 && Date.now() - st < 700 && !e.target.closest('.cal-head')) nav(dx < 0 ? 1 : -1);
-    });
+    if ((t = e.target.closest('[data-add]'))) { if (!D.live) addSheet(); return; }
   }
 
   // ------------------------------------------------------------ sheets
   App.eventSheet = function (e) {
     if (!e) return;
-    var p = App.evColor(e), fam = App.isFamily(e);
+    var p = eventColor(e), fam = App.isFamily(e);
     App.sheet(
-      '<div class="evs" style="' + App.pstyle(p) + '">' +
+      '<div class="evs" style="' + colorStyle(p) + '">' +
       '<div class="evs-band"><div class="label label--on">' + App.fmt.rel(e.start) + ' · ' + App.fmt.month(e.start) + ' ' + e.start.getDate() + '</div>' +
       '<h2 class="serif">' + App.esc(e.title) + '</h2>' +
       '<div class="evs-time num">' + (e.allDay ? 'All day' : App.fmt.range(e.start, e.end)) + '</div></div>' +
       '<div class="evs-body">' +
+      (e.calendarName ? '<div class="evs-row"><span class="evs-cal-dot" style="--c:' + App.esc(eventColor(e)) + '"></span><div><b>' + App.esc(e.calendarName) + '</b><span>Calendar</span></div></div>' : '') +
       (e.travel ? '<div class="evs-row evs-leave">' + App.icon('car', 28) + '<div><b>Leave by ' + App.fmt.time(App.leaveBy(e)) + '</b><span>' + e.travel + ' min drive in current traffic</span></div></div>' : '') +
       (e.loc ? '<div class="evs-row">' + App.icon('pin', 28) + '<div><b>' + App.esc(e.loc) + '</b><span>Tap to send directions to phone</span></div></div>' : '') +
       '<div class="evs-row">' + App.icon('person', 28) + '<div class="evs-people">' + (fam ? D.people : e.people.map(App.person)).map(function (x) {
@@ -287,13 +324,14 @@
     var list = ids.map(App.findEvent).filter(Boolean);
     App.sheet('<div class="sheet-pad"><div class="label">Overlapping</div><h2 class="serif sheet-h">' + list.length + ' more events</h2>' +
       '<div class="more-list">' + list.map(function (e) {
-        return '<button class="more-row" data-ev="' + e.id + '" style="' + App.pstyle(App.evColor(e)) + '"><i></i><b>' + App.esc(e.title) + '</b><span>' + App.fmt.range(e.start, e.end) + '</span></button>';
+        return '<button class="more-row" data-ev="' + e.id + '" style="' + eventStyle(e) + '"><i></i><b>' + App.esc(e.title) + '</b><span>' + App.fmt.range(e.start, e.end) + '</span></button>';
       }).join('') + '</div></div>', {
       onMount: function (s) { s.addEventListener('click', function (ev) { var t = ev.target.closest('[data-ev]'); if (t) App.eventSheet(App.findEvent(t.dataset.ev)); }); }
     });
   }
 
   function addSheet() {
+    if (D.live) return;
     var now = App.now();
     var st = { who: [], day: 0, time: '15:30', dur: 60, title: '' };
     var days = [0, 1, 2, 3, 4];
@@ -377,7 +415,9 @@
       if (!V.el) {
         V.el = el;
         el.addEventListener('click', onClick);
-        swipe(el);
+        // Swipe left/right anywhere on the calendar to change day. Taps still work,
+        // and the click that follows a swipe is ignored.
+        V.swipe = App.swipe(el, function (dir) { nav(dir); });
       }
       // A rerender (demo clock, or a feed refresh landing while the view is open) is not an
       // entry, so it leaves the view on the day being read.
@@ -386,7 +426,8 @@
     },
     // The rail tap usually lands here, not in show(): App.go only rebuilds a view that is
     // unbuilt or stale, and the calendar is neither by the time anyone presses the button.
-    resume: function () { enter(); render(); }
+    resume: function () { enter(); render(); },
+    hide: function () { if (V.swipe) V.swipe.reset(); }
   });
   App.on('minute', function () {
     if (App.current !== 'calendar') return;

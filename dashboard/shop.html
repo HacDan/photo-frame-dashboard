@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F2EEE6">
+  <meta name="referrer" content="no-referrer">
+  <title>Groceries · Home HQ</title>
+  <link rel="icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/css/fonts.css">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/shop-phone.css">
+</head>
+<body>
+  <main class="shop-app">
+    <header class="sp-head">
+      <div>
+        <div class="sp-kicker">Home HQ</div>
+        <h1>Groceries</h1>
+      </div>
+      <span class="sp-live" id="spLive" role="status" aria-live="polite"><i aria-hidden="true"></i><span id="spLiveText">Connecting</span></span>
+    </header>
+
+    <div class="sp-add-wrap">
+      <form class="sp-add" id="spAdd">
+        <label class="sp-sr" for="spInput">Add an item</label>
+        <input id="spInput" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="80" placeholder="Add an item…">
+        <button type="submit" id="spAddBtn">Add</button>
+      </form>
+      <section class="sp-suggest" id="spSuggest" aria-label="Suggestions" hidden></section>
+    </div>
+
+    <section class="sp-usuals" id="spUsuals" aria-label="Usual items">
+      <div class="sp-usuals-head">
+        <span class="sp-label">Usuals</span>
+        <span class="sp-quick-hint">Tap to add</span>
+      </div>
+      <div class="sp-usuals-grid" id="spUsualsGrid"></div>
+    </section>
+
+    <section class="sp-list-wrap">
+      <div class="sp-sec-head">
+        <span class="sp-label">To get</span>
+        <b class="sp-num" id="spCount">0</b>
+      </div>
+      <ul class="sp-list" id="spList"></ul>
+      <div class="sp-empty" id="spEmpty" hidden>All stocked up.<br><i>Nothing left to buy.</i></div>
+      <div class="sp-state" id="spState" hidden></div>
+    </section>
+
+    <section class="sp-done" id="spDoneWrap" hidden>
+      <button class="sp-done-head" id="spDoneToggle" type="button" aria-expanded="false">
+        <span>Got it <b class="sp-num" id="spDoneCount">0</b></span>
+        <span id="spDoneLabel">Show</span>
+      </button>
+      <div class="sp-done-body" id="spDoneBody" hidden>
+        <ul class="sp-list sp-list--done" id="spDoneList"></ul>
+        <button class="sp-clear" id="spClear" type="button">Clear checked items</button>
+      </div>
+    </section>
+  </main>
+
+  <div class="sp-toast" id="spToast" role="status" aria-live="polite"></div>
+  <script type="module" src="/js/shop-phone.js"></script>
+</body>
+</html>

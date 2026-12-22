@@ -154,13 +154,20 @@ async function readSecret(value, file, label) {
 }
 
 const HA_URL = (process.env.HA_URL || 'http://homeassistant.local:8123').replace(/\/+$/, '');
+const HA_WS_URL = HA_URL.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/api/websocket';
 const HA_TOKEN = await readSecret(process.env.HA_TOKEN, process.env.HA_TOKEN_FILE, 'the HA token file');
 const PORT = Number(process.env.HOMEHQ_PORT) || 8787;
 const HOST = process.env.HOMEHQ_HOST || '127.0.0.1';
 // In Docker the LAN address of the host is not visible inside the container.
 const PUBLIC_HOST = (process.env.HOMEHQ_PUBLIC_HOST || '').trim();
 const CACHE_MS = 30_000;
+const SLOW_TTL_MS = 5 * 60 * 1000;
+const CALENDAR_TTL_MS = 5 * 60 * 1000;
+const PUSH_DEBOUNCE_MS = 200;
+const STREAM_HEARTBEAT_MS = 20_000;
+const DOORBELL_FRESH_MS = 30_000;
 const FETCH_MS = 12_000;
+const PUSH_ON = !/^(0|false|off|no)$/i.test(String(process.env.HOMEHQ_PUSH ?? '1').trim());
 const ACCESS_KEY = await readSecret(process.env.HOMEHQ_KEY, process.env.HOMEHQ_KEY_FILE, 'the access key file');
 const LAN = !['127.0.0.1', 'localhost', '::1'].includes(HOST);
 
@@ -209,7 +216,71 @@ try {
   if (error.code !== 'ENOENT') console.warn('[home] Could not read .data/family.json');
 }
 
-const cache = { at: 0, data: null };
+const cache = { at: 0, data: null, gen: 0 };
+let snapshotRevision = 0;
+
+function stampSnapshot(data) {
+  data.revision = ++snapshotRevision;
+  return data;
+}
+
+function invalidateCache() {
+  cache.data = null;
+  cache.at = 0;
+  cache.gen++;
+}
+
+// Slow data changes rarely (time zone, services, areas, forecasts, photos). Keep it
+// separate from the in-memory Home Assistant states so push updates stay fast.
+const slowCache = { data: null, at: 0, loading: null };
+
+// Calendar events are updated by WebSocket subscriptions and refreshed by REST every
+// five minutes as a backup for integrations that do not announce outside edits.
+const calendarCache = {
+  byCalendar: new Map(),
+  events: [],
+  restAt: 0,
+  rangeStart: '',
+  loading: null,
+  liveBySub: new Set(),
+  subVersion: new Map(),
+};
+const calendarSubs = new Map();
+
+// Home Assistant push: one WebSocket in, one-way Server-Sent Events out to the frame.
+const push = {
+  enabled: PUSH_ON && !!HA_TOKEN,
+  state: PUSH_ON && HA_TOKEN ? 'starting' : 'off',
+  ws: null,
+  reconnectTimer: null,
+  reconnectIndex: 0,
+  authFailed: false,
+  authWarned: false,
+  calendarWsUnsupported: false,
+  calendarWarned: false,
+  timeZone: '',
+  shadow: new Map(),
+  statesReady: false,
+  lastEventAt: 0,
+  lastSyncAt: 0,
+  lastConnectedAt: 0,
+  lastMessageAt: 0,
+  lastError: '',
+  eventSeq: 0,
+  entitySeq: new Map(),
+  lastDoorbellPressSec: 0,
+  ignoredDoorbell: new Map(),
+  sections: new Map(),
+  timer: null,
+  rebuilding: false,
+  dirty: false,
+  changed: new Set(),
+  clients: new Set(),
+};
+let wsSeq = 0;
+let stateSubId = 0;
+let shoppingSubId = 0;
+let calendarRefreshTimer = null;
 
 // The frame page posts its own memory use and photo count here (see js/health.js).
 // /api/health returns the last report and the peaks since this service started, so the
@@ -272,7 +343,6 @@ function recordDay(data) {
   if (data.photos) entry.photos = Math.max(entry.photos || 0, data.photos);
   if (data.immich) entry.immich = Math.max(entry.immich || 0, data.immich);
   entry.reports = (entry.reports || 0) + 1;
-  checkMemoryJump(entry);
   queueHistorySave();
 }
 
@@ -313,8 +383,6 @@ try {
         photos: countOf(e.photos, 100000) || 0,
         immich: countOf(e.immich, 100000) || 0,
         reports: countOf(e.reports, 1000000000) || 0,
-        memoryAlert: e.memoryAlert === true,
-        alertedPeakMB: countOf(e.alertedPeakMB, 1000000),
       }))
       .slice(-HISTORY_DAYS);
   }
@@ -322,103 +390,397 @@ try {
   if (error.code !== 'ENOENT') console.warn('[home] Frame history: ' + error.message);
 }
 
-// ---------------------------------------------------------------- alerts
-// A Home Assistant notification when the daily peak memory jumps, or when the frame
-// stops reporting. HOMEHQ_NOTIFY picks the service; notify.notify is the usual group.
-function positive(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+// ---------------------------------------------------------------- shared shopping list
+// The shared list is Home Assistant's built-in Shopping list (todo.shopping_list).
+// Home Assistant stores item names and checked state. This server stores only dashboard
+// extras (quantity and timestamps) in HOMEHQ_STATE_DIR/shopping-qty.json, keyed by the
+// Home Assistant item uid. Screens use /api/shopping. Home Assistant changes arrive
+// through the shopping_list_updated event and polling stays as backup.
+const SHOPPING_ENTITY = 'todo.shopping_list';
+const SHOPPING_META_FILE = join(STATE_DIR, 'shopping-qty.json');
+const SHOPPING_MAX_ITEMS = 300;
+const SHOPPING_MAX_QTY = 99;
+const SHOPPING_READ_TTL_MS = 2500;
+const shopping = { items: [], updated: null };
+let shoppingMeta = {};
+let shoppingMetaWrite = Promise.resolve();
+let shoppingQueue = Promise.resolve();
+let shoppingSyncAt = 0;
+let shoppingSyncError = '';
+let shoppingEventTimer = null;
+
+function cleanItemName(value) {
+  return String(value == null ? '' : value)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
 }
 
-const NOTIFY_SERVICE = (() => {
-  const value = String(process.env.HOMEHQ_NOTIFY || 'notify.notify').trim();
-  return /^(notify|persistent_notification)\.[a-z0-9_]+$/i.test(value) ? value : '';
-})();
-const ALERT_JUMP_MB = positive(process.env.HOMEHQ_ALERT_JUMP_MB, 20);
-const ALERT_JUMP_PCT = positive(process.env.HOMEHQ_ALERT_JUMP_PCT, 25);
-const ALERT_SILENT_MS = positive(process.env.HOMEHQ_ALERT_SILENT_MIN, 6) * 60000;
-// A restart waits the same time again before it calls the frame silent.
-const alertsStart = Date.now();
-// Any record means the frame was alive at some point, so a dead frame after a restart
-// still gets the silence alert.
-let frameSeen = frameHistory.length > 0;
-let silentAlerted = false;
-let silenceBusy = false;
-let alertSentAt = 0;
-let alertError = null;
-let alertWarned = false;
+function displayItemName(value) {
+  const name = cleanItemName(value);
+  return name ? name.charAt(0).toUpperCase() + name.slice(1) : '';
+}
 
-async function notify(title, message) {
-  if (!NOTIFY_SERVICE) return false;
-  if (!HA_TOKEN) {
-    if (!alertWarned) {
-      alertWarned = true;
-      console.warn('[home] Frame alerts are off: no HA_TOKEN.');
-    }
-    return false;
+function cleanQty(value) {
+  const qty = Number(value);
+  return Number.isFinite(qty) ? Math.min(SHOPPING_MAX_QTY, Math.max(1, Math.round(qty))) : 1;
+}
+
+function cleanTime(value) {
+  const time = Number(value);
+  return Number.isFinite(time) && time > 0 ? time : 0;
+}
+
+function validShoppingMeta(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const items = raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items) ? raw.items : {};
+  for (const [id, value] of Object.entries(items)) {
+    if (!/^[A-Za-z0-9._:-]{1,120}$/.test(id) || !value || typeof value !== 'object') continue;
+    const doneAt = cleanTime(value.doneAt);
+    out[id] = {
+      qty: cleanQty(value.qty),
+      addedAt: cleanTime(value.addedAt) || Date.now(),
+      doneAt: doneAt || null,
+    };
   }
+  return out;
+}
+
+function shoppingItemView(item) {
+  return { id: item.id, name: item.name, qty: item.qty, done: item.done, addedAt: item.addedAt, doneAt: item.doneAt };
+}
+
+function shoppingView() {
+  return { items: shopping.items.map(shoppingItemView), updated: shopping.updated };
+}
+
+// Quantities are dashboard-only, so they live in a small local sidecar file. Keep the
+// file keyed by the Home Assistant item uid, and prune keys when items leave the list.
+try {
+  shoppingMeta = validShoppingMeta(JSON.parse(await readFile(SHOPPING_META_FILE, 'utf8')));
+} catch (error) {
+  if (error.code !== 'ENOENT') console.warn('[home] Shopping quantities: ' + error.message);
+}
+
+function shoppingMetaKey(meta) {
+  return Object.keys(meta).sort().map((id) => [id, meta[id].qty, meta[id].addedAt, meta[id].doneAt]);
+}
+
+function shoppingItemsKey(items) {
+  return JSON.stringify(items.map((item) => [item.id, item.name, item.qty, item.done, item.addedAt, item.doneAt]));
+}
+
+function saveShoppingMeta() {
+  const text = JSON.stringify({ version: 1, items: shoppingMeta }, null, 2) + '\n';
+  const run = shoppingMetaWrite.catch(() => {}).then(async () => {
+    await mkdir(STATE_DIR, { recursive: true });
+    const tmp = SHOPPING_META_FILE + '.tmp';
+    await writeFile(tmp, text);
+    await rename(tmp, SHOPPING_META_FILE);
+  });
+  shoppingMetaWrite = run.catch(() => {});
+  return run;
+}
+
+async function saveShoppingMetaSafe() {
   try {
-    await ha('/api/services/' + NOTIFY_SERVICE.replace('.', '/'), {
-      method: 'POST',
-      body: JSON.stringify({ title, message }),
-    });
-    alertSentAt = Date.now();
-    alertError = null;
-    alertWarned = false;
-    console.log('[home] Alert sent: ' + title);
-    return true;
+    await saveShoppingMeta();
   } catch (error) {
-    alertError = error.message;
-    if (!alertWarned) {
-      alertWarned = true;
-      console.warn('[home] Alert failed: ' + error.message);
-    }
-    return false;
+    console.warn('[home] Shopping quantities: ' + error.message);
   }
 }
 
-// Compare today's peak with the highest peak of the 7 days before it. Both limits must
-// pass, so a small frame does not alert on a few megabytes. One alert a day, and another
-// only if the peak later doubles, so a bigger jump is not hidden.
-async function checkMemoryJump(entry) {
-  if (!entry.peakHeapMB) return;
-  const alerted = entry.alertedPeakMB || 0;
-  if (entry.memoryAlert && (!alerted || entry.peakHeapMB < alerted * 2)) return;
-  const before = frameHistory.filter((e) => e.date < entry.date && e.peakHeapMB).slice(-7);
-  if (before.length < 2) return;
-  const base = Math.max(...before.map((e) => e.peakHeapMB));
-  const jump = entry.peakHeapMB - base;
-  const percent = base ? Math.round((jump / base) * 100) : 100;
-  if (jump < ALERT_JUMP_MB || percent < ALERT_JUMP_PCT) return;
-  // Mark the day only when Home Assistant accepts the call, so a failed send retries.
-  const sent = await notify('Home HQ frame memory jump',
-    'Today\'s peak is ' + entry.peakHeapMB + ' MB. The highest of the ' + before.length +
-    ' earlier days was ' + base + ' MB, so this is ' + jump + ' MB more (+' + percent +
-    '%). The frame holds ' + entry.photos + ' photos.');
-  if (!sent) return;
-  entry.memoryAlert = true;
-  entry.alertedPeakMB = entry.peakHeapMB;
-  queueHistorySave();
+// Change an item quantity and save it. Put the old value back if the save fails.
+async function saveQtyChange(item, nextQty) {
+  const beforeQty = item.qty;
+  const beforeMeta = shoppingMeta[item.id] ? Object.assign({}, shoppingMeta[item.id]) : null;
+  item.qty = nextQty;
+  shoppingMeta[item.id] = Object.assign({}, beforeMeta || { qty: beforeQty, addedAt: item.addedAt, doneAt: item.doneAt || null }, { qty: nextQty });
+  try {
+    await saveShoppingMeta();
+  } catch (error) {
+    item.qty = beforeQty;
+    if (beforeMeta) shoppingMeta[item.id] = beforeMeta;
+    else delete shoppingMeta[item.id];
+    throw error;
+  }
 }
 
-async function silenceCheck() {
-  if (!frameSeen || silentAlerted || !NOTIFY_SERVICE || silenceBusy) return;
-  const last = frameStatus.at || alertsStart;
-  const quiet = Date.now() - last;
-  if (quiet < ALERT_SILENT_MS) return;
-  // A failed send tries again on the next check.
-  silenceBusy = true;
-  const minutes = Math.max(1, Math.round(quiet / 60000));
-  const sent = await notify('Home HQ frame stopped reporting',
-    'The frame sent no report for ' + minutes + (minutes === 1 ? ' minute' : ' minutes') +
-    '. It may have crashed or lost the network.');
-  if (sent) silentAlerted = true;
-  silenceBusy = false;
+function missingShoppingItem() {
+  const error = new Error('That item is no longer on the list.');
+  error.status = 404;
+  return error;
 }
 
-// One check a minute is enough; a test can shorten the silence limit.
-const SILENCE_CHECK_MS = Math.min(60000, Math.max(1000, Math.round(ALERT_SILENT_MS / 4)));
-setInterval(silenceCheck, SILENCE_CHECK_MS).unref();
+function noteShoppingError(error) {
+  const message = error && error.message ? error.message : String(error);
+  if (message !== shoppingSyncError) {
+    shoppingSyncError = message;
+    console.warn('[home] Shopping list: ' + message);
+  }
+}
+
+function nextShoppingStamp() {
+  const last = Date.parse(shopping.updated || '') || 0;
+  return new Date(Math.max(Date.now(), last + 1)).toISOString();
+}
+
+function finishShopping(extra) {
+  shopping.updated = nextShoppingStamp();
+  const view = shoppingView();
+  if (cache.data) cache.data.shopping = view;
+  sendStreamEvent('shopping', view);
+  return Object.assign({}, view, extra || {});
+}
+
+// Run every list change and Home Assistant refresh in order, so two phones cannot
+// overwrite each other's writes and a refresh cannot replace a newer local quantity.
+function changeShopping(body) {
+  const run = shoppingQueue.then(() => applyShopping(body), () => applyShopping(body));
+  shoppingQueue = run.catch(() => {});
+  return run;
+}
+
+function refreshShoppingFromHA(options = {}) {
+  const opts = options || {};
+  const run = shoppingQueue.then(async () => {
+    if (!opts.force && opts.throttleMs && Date.now() - shoppingSyncAt < opts.throttleMs) return false;
+    return syncShoppingLocked(opts);
+  });
+  shoppingQueue = run.catch(() => {});
+  return run;
+}
+
+function queueShoppingRefresh() {
+  if (shoppingEventTimer) clearTimeout(shoppingEventTimer);
+  shoppingEventTimer = setTimeout(() => {
+    shoppingEventTimer = null;
+    refreshShoppingFromHA({ force: true }).catch(noteShoppingError);
+  }, 120);
+  if (shoppingEventTimer.unref) shoppingEventTimer.unref();
+}
+
+function onHaShoppingEvent() {
+  push.lastEventAt = Date.now();
+  queueShoppingRefresh();
+}
+
+async function haTodo(service, data) {
+  try {
+    await ha('/api/services/todo/' + service, {
+      method: 'POST',
+      body: JSON.stringify(Object.assign({ entity_id: SHOPPING_ENTITY }, data || {})),
+    });
+  } catch (error) {
+    throw new Error('Home Assistant did not apply the shopping change: ' + error.message);
+  }
+}
+
+async function fetchHaShoppingItems() {
+  let data;
+  try {
+    data = await ha('/api/services/todo/get_items?return_response', {
+      method: 'POST',
+      body: JSON.stringify({ entity_id: SHOPPING_ENTITY, status: ['needs_action', 'completed'] }),
+    });
+  } catch (error) {
+    throw new Error('Could not read Home Assistant: ' + error.message);
+  }
+  const group = data && data.service_response && data.service_response[SHOPPING_ENTITY];
+  if (!group || !Array.isArray(group.items)) {
+    throw new Error(SHOPPING_ENTITY + ' was not found in Home Assistant. Add the Shopping list integration.');
+  }
+  const items = [];
+  const seen = new Set();
+  for (const raw of group.items) {
+    const id = String(raw && raw.uid ? raw.uid : '');
+    const name = cleanItemName(raw && raw.summary);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    items.push({ id, name, done: raw.status === 'completed' });
+    if (items.length >= SHOPPING_MAX_ITEMS) break;
+  }
+  return items;
+}
+
+// Merge Home Assistant names and checked state with local quantities and timestamps.
+function mergeHaShopping(haItems, previousItems, previousMeta, now) {
+  const prevById = new Map((previousItems || []).map((item) => [item.id, item]));
+  const nextMeta = {};
+  const items = haItems.map((haItem) => {
+    const prev = prevById.get(haItem.id);
+    const old = previousMeta[haItem.id];
+    const qty = old ? cleanQty(old.qty) : (prev ? prev.qty : 1);
+    let addedAt = old ? (cleanTime(old.addedAt) || now) : (prev ? prev.addedAt : now);
+    let doneAt = old && cleanTime(old.doneAt) ? cleanTime(old.doneAt) : (prev && prev.done && prev.doneAt ? prev.doneAt : null);
+    if (haItem.done) {
+      if (!doneAt) doneAt = now;
+    } else {
+      doneAt = null;
+      if (prev && prev.done) addedAt = now;
+    }
+    nextMeta[haItem.id] = { qty, addedAt, doneAt };
+    return { id: haItem.id, name: haItem.name, qty, done: haItem.done, addedAt, doneAt };
+  });
+  return { items, meta: nextMeta };
+}
+
+async function syncShoppingLocked(options = {}) {
+  const haItems = await fetchHaShoppingItems();
+  shoppingSyncAt = Date.now();
+  shoppingSyncError = '';
+  const merged = mergeHaShopping(haItems, shopping.items, shoppingMeta, Date.now());
+  const itemsChanged = shoppingItemsKey(merged.items) !== shoppingItemsKey(shopping.items);
+  const metaChanged = JSON.stringify(shoppingMetaKey(merged.meta)) !== JSON.stringify(shoppingMetaKey(shoppingMeta));
+  shopping.items = merged.items;
+  shoppingMeta = merged.meta;
+  // Save after any real list change. Revived and restored items seed metadata before
+  // this sync, so an item change also needs a save.
+  if (itemsChanged || metaChanged) await saveShoppingMetaSafe();
+  if (!itemsChanged) return false;
+  if (options.announce === false) return true;
+  finishShopping();
+  return true;
+}
+
+async function applyShopping(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Bad shopping request');
+  const action = String(body.action || '');
+  if (!['add', 'set', 'clearDone', 'restore'].includes(action)) throw badRequest('Unknown shopping action');
+  if (action === 'add' && !cleanItemName(body.name)) throw badRequest('Type an item name.');
+  if (action === 'restore' && !Array.isArray(body.items)) throw badRequest('Missing items to restore');
+  const hasQty = body.qty != null;
+  const hasDelta = body.delta != null;
+  if (action === 'set') {
+    if (hasQty && hasDelta) throw badRequest('Bad item amount');
+    if (typeof body.done !== 'boolean' && !hasQty && !hasDelta) throw badRequest('Missing item change');
+    if (hasQty) {
+      const qty = Number(body.qty);
+      if (!Number.isInteger(qty) || qty < 1 || qty > SHOPPING_MAX_QTY) throw badRequest('Bad item amount');
+    }
+    if (hasDelta) {
+      const delta = Number(body.delta);
+      if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > SHOPPING_MAX_QTY) throw badRequest('Bad item amount');
+    }
+  }
+  // Start from the latest Home Assistant list before reading or changing an item.
+  await syncShoppingLocked({ announce: true });
+
+  if (action === 'add') {
+    const typed = cleanItemName(body.name);
+    const key = typed.toLowerCase();
+    let item = shopping.items.find((x) => !x.done && x.name.toLowerCase() === key);
+    if (item) {
+      if (item.qty >= SHOPPING_MAX_QTY) throw badRequest('That item is already at the maximum amount.');
+      await saveQtyChange(item, item.qty + 1);
+      return finishShopping({ item: shoppingItemView(item) });
+    }
+    item = shopping.items.find((x) => x.done && x.name.toLowerCase() === key);
+    if (item) {
+      const beforeMeta = shoppingMeta[item.id];
+      shoppingMeta[item.id] = { qty: 1, addedAt: Date.now(), doneAt: null };
+      let wrote = false;
+      try {
+        await haTodo('update_item', { item: item.id, status: 'needs_action' });
+        wrote = true;
+        await syncShoppingLocked({ announce: false });
+      } catch (error) {
+        if (!wrote) {
+          if (beforeMeta) shoppingMeta[item.id] = beforeMeta;
+          else delete shoppingMeta[item.id];
+        }
+        throw error;
+      }
+      const revived = shopping.items.find((x) => x.id === item.id);
+      return finishShopping({ item: revived ? shoppingItemView(revived) : null });
+    }
+    if (shopping.items.length >= SHOPPING_MAX_ITEMS) throw badRequest('The list is full. Clear checked items first.');
+    const beforeIds = new Set(shopping.items.map((x) => x.id));
+    await haTodo('add_item', { item: displayItemName(typed) });
+    await syncShoppingLocked({ announce: false });
+    const added = shopping.items.find((x) => !beforeIds.has(x.id)) ||
+      shopping.items.find((x) => !x.done && x.name.toLowerCase() === key);
+    return finishShopping({ item: added ? shoppingItemView(added) : null });
+  }
+
+  if (action === 'set') {
+    const item = shopping.items.find((x) => x.id === String(body.id || ''));
+    if (!item) throw missingShoppingItem();
+    let qtyNext = null;
+    if (hasDelta) qtyNext = Math.min(SHOPPING_MAX_QTY, Math.max(1, item.qty + Number(body.delta)));
+    else if (hasQty) qtyNext = Number(body.qty);
+    let changed = false;
+    if (typeof body.done === 'boolean' && item.done !== body.done) {
+      await haTodo('update_item', { item: item.id, status: body.done ? 'completed' : 'needs_action' });
+      await syncShoppingLocked({ announce: false });
+      changed = true;
+    }
+    const current = shopping.items.find((x) => x.id === item.id);
+    if (!current) throw missingShoppingItem();
+    if (qtyNext != null && current.qty !== qtyNext) {
+      await saveQtyChange(current, qtyNext);
+      changed = true;
+    }
+    if (!changed) return Object.assign({}, shoppingView(), { item: shoppingItemView(current) });
+    return finishShopping({ item: shoppingItemView(current) });
+  }
+
+  if (action === 'clearDone') {
+    const gone = shopping.items.filter((x) => x.done);
+    if (!gone.length) return Object.assign({}, shoppingView(), { cleared: [] });
+    const cleared = gone.map(shoppingItemView);
+    await haTodo('remove_completed_items', {});
+    await syncShoppingLocked({ announce: false });
+    return finishShopping({ cleared });
+  }
+
+  if (action === 'restore') {
+    const beforeIds = new Set(shopping.items.map((x) => x.id));
+    let restored = 0;
+    const toAdd = [];
+    for (const raw of body.items.slice(0, SHOPPING_MAX_ITEMS)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const name = cleanItemName(raw.name);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      const qty = cleanQty(raw.qty);
+      const doneAt = cleanTime(raw.doneAt) || Date.now();
+      const addedAt = cleanTime(raw.addedAt) || Date.now();
+      const active = shopping.items.find((x) => !x.done && x.name.toLowerCase() === key);
+      if (active) {
+        await saveQtyChange(active, Math.min(SHOPPING_MAX_QTY, active.qty + qty));
+        restored += 1;
+        continue;
+      }
+      if (shopping.items.length + toAdd.length >= SHOPPING_MAX_ITEMS) break;
+      toAdd.push({ name, qty, addedAt, doneAt });
+    }
+    if (toAdd.length) {
+      for (const entry of toAdd) await haTodo('add_item', { item: entry.name });
+      await syncShoppingLocked({ announce: false });
+      const newItems = shopping.items.filter((x) => !beforeIds.has(x.id));
+      const matched = [];
+      for (const entry of toAdd) {
+        const index = newItems.findIndex((x) => x.name.toLowerCase() === entry.name.toLowerCase());
+        if (index < 0) continue;
+        const item = newItems.splice(index, 1)[0];
+        matched.push({ entry, item });
+      }
+      for (const pair of matched) {
+        await haTodo('update_item', { item: pair.item.id, status: 'completed' });
+        shoppingMeta[pair.item.id] = { qty: pair.entry.qty, addedAt: pair.entry.addedAt, doneAt: pair.entry.doneAt };
+      }
+      if (matched.length) await syncShoppingLocked({ announce: false });
+      restored += matched.length;
+    }
+    if (!restored) return Object.assign({}, shoppingView(), { restored: 0 });
+    return finishShopping({ restored });
+  }
+
+  throw badRequest('Unknown shopping action');
+}
 
 function saveFrameStatus(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Missing frame status');
@@ -443,10 +805,6 @@ function saveFrameStatus(body) {
   frameStatus.reports++;
   if (frameStatus.data.heapMB) frameStatus.peakHeapMB = Math.max(frameStatus.peakHeapMB, frameStatus.data.heapMB);
   if (frameStatus.data.imageMP) frameStatus.peakImageMP = Math.max(frameStatus.peakImageMP, frameStatus.data.imageMP);
-  const wasSilent = silentAlerted;
-  silentAlerted = false;
-  frameSeen = true;
-  if (wasSilent) notify('Home HQ frame is back', 'The frame is sending reports again.');
   recordDay(frameStatus.data);
 }
 
@@ -469,19 +827,22 @@ function healthBody() {
     source: cache.data ? cache.data.source : null,
     updated: cache.data ? cache.data.updated : null,
     frame: frameHealth(),
+    push: {
+      enabled: push.enabled,
+      state: push.state,
+      connected: push.state === 'connected',
+      lastEventAt: push.lastEventAt ? new Date(push.lastEventAt).toISOString() : null,
+      lastSyncAt: push.lastSyncAt ? new Date(push.lastSyncAt).toISOString() : null,
+      lastConnectedAt: push.lastConnectedAt ? new Date(push.lastConnectedAt).toISOString() : null,
+      lastError: push.lastError || null,
+      clients: push.clients.size,
+      calendarSubscriptions: Array.from(calendarSubs.values()).filter((sub) => sub.active).length,
+    },
     // One entry a day: the highest values seen that day.
     frameHistory: {
       days: frameHistory,
       savedAt: historySavedAt ? new Date(historySavedAt).toISOString() : null,
       lastWriteError: historyError,
-    },
-    alerts: {
-      notify: NOTIFY_SERVICE || null,
-      jumpMB: ALERT_JUMP_MB,
-      jumpPercent: ALERT_JUMP_PCT,
-      silentMinutes: Math.max(1, Math.round(ALERT_SILENT_MS / 60000)),
-      lastSentAt: alertSentAt ? new Date(alertSentAt).toISOString() : null,
-      lastError: alertError,
     },
     server: {
       memoryMB: Math.round(mem.rss / 1048576),
@@ -543,14 +904,15 @@ function firstName(value) {
 }
 
 async function ha(path, options = {}) {
+  const { timeout, ...rest } = options;
   const res = await fetch(HA_URL + path, {
-    ...options,
+    ...rest,
     headers: {
       Authorization: 'Bearer ' + HA_TOKEN,
       'Content-Type': 'application/json',
-      ...(options.headers || {}),
+      ...(rest.headers || {}),
     },
-    signal: AbortSignal.timeout(FETCH_MS),
+    signal: AbortSignal.timeout(Number(timeout) || FETCH_MS),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -632,6 +994,7 @@ function buildPeople(states) {
       fullName: full,
       entity_id: entry.entity_id,
       home: raw === 'home',
+      presence: entry.presence !== false,
       status: raw === 'home' ? 'Home' : raw === 'not_home' ? 'Away' : (entry.status || title(raw)),
       color: entry.color || palette.color,
       rgb: entry.rgb || palette.rgb,
@@ -665,14 +1028,60 @@ function namedPeople(title) {
   return Array.from(found);
 }
 
-function normalizeEvent(event, calendar, people, index, timeZone) {
-  const allDay = !!(event.start && event.start.date);
-  const start = allDay
-    ? allDayDate(event.start.date, timeZone)
-    : new Date(event.start && event.start.dateTime);
-  const end = allDay
-    ? allDayDate((event.end && event.end.date), timeZone)
-    : new Date(event.end && event.end.dateTime);
+const CALENDAR_DEFAULTS = {
+  'calendar.family': { name: 'Family', color: '#22c55e' },
+  'calendar.david_mcclellan_p_gmail_com': { name: 'David', color: '#3b82f6' },
+  'calendar.rachael_mcclellan_l_gmail_com': { name: 'Rachael', color: '#ec4899' },
+  'calendar.home': { name: 'Home', color: '#14b8a6' },
+  'calendar.bills': { name: 'Bills', color: '#f97316' },
+  'calendar.birthdays': { name: 'Birthdays', color: '#c084fc' },
+  'calendar.b_school': { name: 'B School', color: '#818cf8' },
+  'calendar.c_school': { name: 'C School', color: '#0ea5e9' },
+  'calendar.e_school': { name: 'E School', color: '#eab308' },
+  'calendar.meal_planner': { name: 'Meals', color: '#ef4444' },
+  'calendar.recurring_events': { name: 'Recurring', color: '#94a3b8' },
+};
+const CALENDAR_COLOR = /^#[0-9a-f]{6}$/i;
+
+function calendarMeta(calendar) {
+  const fallback = CALENDAR_DEFAULTS[calendar.entity_id] || {};
+  const name = String(calendar.name || fallback.name || calendar.entity_id).trim().slice(0, 60);
+  const rawColor = String(calendar.color || '').trim();
+  const color = CALENDAR_COLOR.test(rawColor) ? rawColor : (fallback.color || '#64748b');
+  return { name, color };
+}
+
+function eventTime(value, timeZone) {
+  // REST calendar events use { date } or { dateTime } objects.
+  // WebSocket subscription events use flat date or ISO datetime strings.
+  if (value && typeof value === 'object') {
+    if (typeof value.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.date)) {
+      return { allDay: true, date: value.date, at: allDayDate(value.date, timeZone) };
+    }
+    return { allDay: false, date: '', at: new Date(value.dateTime) };
+  }
+  if (typeof value === 'string' && value) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      return { allDay: true, date: value, at: allDayDate(value, timeZone) };
+    }
+    return { allDay: false, date: '', at: new Date(value) };
+  }
+  return { allDay: false, date: '', at: new Date(NaN) };
+}
+
+function normalizeEvent(event, calendar, people, index, timeZone, meta) {
+  const startParts = eventTime(event.start, timeZone);
+  const endParts = eventTime(event.end, timeZone);
+  const allDay = event.all_day === true || startParts.allDay;
+  let start = startParts.at;
+  let end = endParts.at;
+  if (allDay) {
+    const startDate = startParts.date || (typeof event.start === 'string' ? event.start.slice(0, 10) : '');
+    const endDate = endParts.date || (typeof event.end === 'string' ? event.end.slice(0, 10) : '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) return null;
+    start = allDayDate(startDate, timeZone);
+    end = allDayDate(endDate, timeZone);
+  }
   if (Number.isNaN(+start) || Number.isNaN(+end)) return null;
   const base = peopleFor(calendar, people);
   const named = namedPeople(event.summary).filter((id) => people.some((p) => p.id === id));
@@ -685,13 +1094,18 @@ function normalizeEvent(event, calendar, people, index, timeZone) {
     people: Array.from(new Set(base.concat(named))),
     loc: event.location || '',
     notes: event.description || '',
+    calendar: calendar.entity_id,
+    calendarName: meta.name,
+    calendarColor: meta.color,
   };
 }
 
 async function buildEvents(calendars, people, timeZone) {
-  const start = dayStart(new Date(), timeZone);
-  const end = addDays(new Date(), timeZone, 62);
+  const range = calendarRange(timeZone);
+  const start = range.start;
+  const end = range.end;
   const lists = await Promise.all(calendars.map(async (calendar) => {
+    const meta = calendarMeta(calendar);
     const path = '/api/calendars/' + encodeURIComponent(calendar.entity_id) +
       '?start=' + encodeURIComponent(start) + '&end=' + encodeURIComponent(end);
     let events;
@@ -699,12 +1113,19 @@ async function buildEvents(calendars, people, timeZone) {
       events = await ha(path);
     } catch (error) {
       console.warn('[home] Calendar ' + calendar.entity_id + ' unavailable: ' + error.message);
-      return [];
+      return { calendar: calendar.entity_id, failed: true, events: [] };
     }
-    if (!Array.isArray(events)) return [];
-    return events.map((event, index) => normalizeEvent(event, calendar, people, index, timeZone)).filter(Boolean);
+    if (!Array.isArray(events)) {
+      console.warn('[home] Calendar ' + calendar.entity_id + ' returned no event list');
+      return { calendar: calendar.entity_id, failed: true, events: [] };
+    }
+    return {
+      calendar: calendar.entity_id,
+      failed: false,
+      events: events.map((event, index) => normalizeEvent(event, calendar, people, index, timeZone, meta)).filter(Boolean),
+    };
   }));
-  return lists.flat().sort((a, b) => +new Date(a.start) - +new Date(b.start));
+  return lists;
 }
 
 async function forecast(entityId, type) {
@@ -774,7 +1195,12 @@ function buildHome(devices) {
   };
 }
 
-const AREA_TEMPLATE = "{% set ns = namespace(items=[]) %}{% for s in states.light %}{% set ns.items = ns.items + [{'id': s.entity_id, 'area': area_name(s.entity_id)}] %}{% endfor %}{% for s in states.lock %}{% set ns.items = ns.items + [{'id': s.entity_id, 'area': area_name(s.entity_id)}] %}{% endfor %}{{ ns.items | tojson }}";
+const AREA_TEMPLATE = [
+  "{% set ns = namespace(items=[]) %}",
+  ...['light', 'switch', 'fan', 'lock', 'alarm_control_panel'].map((domain) =>
+    `{% for s in states.${domain} %}{% set ns.items = ns.items + [{'id': s.entity_id, 'area': area_name(s.entity_id)}] %}{% endfor %}`),
+  "{{ ns.items | tojson }}",
+].join('');
 
 async function fetchAreas() {
   try {
@@ -816,41 +1242,348 @@ function buildCameras(states) {
       // Agent DVR keeps a disconnected camera in the "idle" state. Its `connected`
       // flag is the real test; without it the dashboard gets an offline placeholder.
       available: state.state !== 'unavailable' && attrs.connected !== false,
+      featured: entry.featured === true,
     };
   }).filter(Boolean);
 }
 
-// One media player: media_entity from .data/family.json, else whatever is playing.
-function buildMedia(states) {
-  const players = states.filter((s) => s.entity_id.startsWith('media_player.'));
-  const configured = String(family.media_entity || '').trim();
-  let state = configured ? players.find((s) => s.entity_id === configured) : null;
-  // If the chosen player is idle, show whatever is actually playing.
-  state = players.find((s) => s.state === 'playing') || state;
-  if (!state) {
-    state = players.find((s) => s.state !== 'unavailable' && s.state !== 'off') || players[0];
+// Media players for the Media tab. The Home tab still uses media_entity as a quick card;
+// only the home player and the configured Media players can be controlled.
+const MEDIA_PLAYERS_DEFAULTS = [
+  { entity_id: 'media_player.living_room_tv', name: 'Living Room TV', remote: 'remote.living_room_tv' },
+  { entity_id: 'media_player.shield_2', name: 'Living Room Shield' },
+];
+
+function mediaEntityConfig() {
+  return validEntity(family.media_entity, HOME_ENTITY.media, '');
+}
+
+function mediaPlayersConfig() {
+  const raw = family.media_players;
+  if (!Array.isArray(raw)) return MEDIA_PLAYERS_DEFAULTS.map((item) => Object.assign({}, item));
+  const seen = new Set();
+  const out = raw.map((item) => {
+    const obj = typeof item === 'string' ? { entity_id: item } : (item && typeof item === 'object' ? item : {});
+    const entity_id = validEntity(obj.entity_id, HOME_ENTITY.media, '');
+    if (!entity_id || seen.has(entity_id)) return null;
+    seen.add(entity_id);
+    const name = String(obj.name || '').trim().slice(0, 40) || entity_id;
+    const remote = validEntity(obj.remote, HOME_ENTITY.remote, '');
+    return remote ? { entity_id, name, remote } : { entity_id, name };
+  }).filter(Boolean);
+  if (!out.length && raw.length) return MEDIA_PLAYERS_DEFAULTS.map((item) => Object.assign({}, item));
+  return out;
+}
+
+function allowedMediaIds() {
+  return Array.from(new Set([mediaEntityConfig(), ...mediaPlayersConfig().map((item) => item.entity_id)].filter(Boolean)));
+}
+
+function mediaSourceList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const value = typeof item === 'string' ? item.trim() : '';
+    if (!value || out.includes(value)) continue;
+    out.push(value.slice(0, 80));
+    if (out.length >= 40) break;
   }
-  if (!state) return null;
+  return out;
+}
+
+// Home Assistant media player feature bits. The snapshot flags and the control
+// checks use this one map, so the browser and server agree on each player.
+const MEDIA_FEATURE = {
+  pause: 1, volumeSet: 4, volumeMute: 8, turnOn: 128, turnOff: 256,
+  volumeStep: 1024, selectSource: 2048, play: 16384,
+};
+
+function mediaCapabilities(features) {
+  const f = Number(features) || 0;
+  return {
+    canPlayPause: (f & MEDIA_FEATURE.pause) !== 0 || (f & MEDIA_FEATURE.play) !== 0,
+    canSetVolume: (f & MEDIA_FEATURE.volumeSet) !== 0,
+    canStepVolume: (f & MEDIA_FEATURE.volumeStep) !== 0,
+    canMute: (f & MEDIA_FEATURE.volumeMute) !== 0,
+    canTurnOn: (f & MEDIA_FEATURE.turnOn) !== 0,
+    canTurnOff: (f & MEDIA_FEATURE.turnOff) !== 0,
+    canSelectSource: (f & MEDIA_FEATURE.selectSource) !== 0,
+  };
+}
+
+async function mediaCapabilityState(entityId) {
+  const state = await ha('/api/states/' + encodeURIComponent(entityId));
+  const features = state && state.attributes && state.attributes.supported_features;
+  return { state, caps: mediaCapabilities(features) };
+}
+
+function mediaPlayerView(state) {
   const attrs = state.attributes || {};
-  const features = Number(attrs.supported_features) || 0;
+  const caps = mediaCapabilities(attrs.supported_features);
   const title = attrs.media_title || '';
   const artist = attrs.media_artist || attrs.media_series_title || attrs.app_name || '';
+  const appName = attrs.app_name || '';
+  const source = attrs.source || '';
+  const sources = mediaSourceList(attrs.source_list);
+  const artKey = [title, artist, appName, source].filter(Boolean).join(' ');
   const artwork = attrs.entity_picture
-    ? '/api/media/art?entity=' + encodeURIComponent(state.entity_id) + '&v=' + slug(title + ' ' + artist)
+    ? '/api/media/art?entity=' + encodeURIComponent(state.entity_id) + '&v=' + slug(artKey)
     : '';
+  const volumeRaw = attrs.volume_level == null ? null : Number(attrs.volume_level);
   return {
     entity_id: state.entity_id,
     name: attrs.friendly_name || state.entity_id,
     title,
     artist,
+    appName,
+    source,
+    sources,
     state: state.state,
     playing: state.state === 'playing',
-    volume: attrs.volume_level == null ? null : Math.round(Number(attrs.volume_level) * 100),
+    volume: Number.isFinite(volumeRaw) ? Math.round(volumeRaw * 100) : null,
+    muted: attrs.is_volume_muted === true,
     artwork,
-    available: state.state !== 'unavailable',
-    // PAUSE = 1, PLAY = 16384
-    canPlayPause: (features & 1) !== 0 || (features & 16384) !== 0,
+    available: state.state !== 'unavailable' && state.state !== 'unknown',
+    ...caps,
+    canSelectSource: caps.canSelectSource && sources.length > 0,
   };
+}
+
+// One media player for the Home card: media_entity from .data/family.json, else whatever
+// allowed player is playing. Other media players are never exposed.
+function buildMedia(states) {
+  const allowed = new Set(allowedMediaIds());
+  const players = states.filter((s) => allowed.has(s.entity_id));
+  const configured = mediaEntityConfig();
+  let state = configured ? players.find((s) => s.entity_id === configured) : null;
+  // If the chosen player is idle, show whatever is actually playing.
+  state = players.find((s) => s.state === 'playing') || state;
+  if (!state) {
+    state = players.find((s) => s.state !== 'unavailable' && s.state !== 'unknown' && s.state !== 'off') || players[0];
+  }
+  return state ? mediaPlayerView(state) : null;
+}
+
+function buildMediaPlayers(states) {
+  const byId = new Map(states.map((s) => [s.entity_id, s]));
+  return mediaPlayersConfig().map((item) => {
+    const state = byId.get(item.entity_id);
+    if (!state) {
+      return {
+        entity_id: item.entity_id, name: item.name, title: '', artist: '', appName: '', source: '', sources: [], state: 'unavailable',
+        playing: false, volume: null, muted: false, artwork: '', available: false,
+        ...mediaCapabilities(0), canSelectSource: false,
+        remote: item.remote || '', remoteAvailable: false,
+      };
+    }
+    const view = mediaPlayerView(state);
+    view.name = item.name || view.name;
+    view.remote = item.remote || '';
+    const remoteState = item.remote ? byId.get(item.remote) : null;
+    view.remoteAvailable = !!remoteState && remoteState.state !== 'unavailable' && remoteState.state !== 'unknown';
+    return view;
+  });
+}
+
+const TODAY_CHORES_DEFAULT = 'input_text.chores';
+
+function todayChoresConfig() {
+  return validEntity(family.chores_entity, HOME_ENTITY.inputText, TODAY_CHORES_DEFAULT);
+}
+
+function buildTodayChores(states) {
+  const entity = todayChoresConfig();
+  const state = states.find((s) => s.entity_id === entity);
+  if (!state) return { entity_id: entity, available: false, items: [], count: 0 };
+  const raw = String(state.state || '');
+  const available = raw !== 'unavailable' && raw !== 'unknown';
+  const items = available
+    ? raw.split('|').map((item) => item.trim()).filter(Boolean).slice(0, 20).map((item) => item.slice(0, 120))
+    : [];
+  return { entity_id: entity, available, items, count: items.length };
+}
+
+// ---------------------------------------------------------------- music button
+// One kid-friendly button on the Today screen. The track stays here, so a tap cannot
+// ask Home Assistant to run anything else. Spotcast is the reliable path for a Google
+// Cast speaker; the official Spotify integration is the fallback when the speaker is
+// already a Spotify Connect source.
+const MUSIC_DEFAULTS = {
+  label: 'Dance Mode',
+  track: 'spotify:track:34oa5y5p5SyWk7GfjdeNJY',
+  artist: 'Bluey',
+  speaker_entity: 'media_player.living_room_home_mini',
+};
+const MUSIC_SPOTIFY_URI = /^spotify:(track|album|playlist|episode|show):[a-z0-9]+$/i;
+
+function musicConfig() {
+  const raw = family.music_button && typeof family.music_button === 'object' ? family.music_button : {};
+  const pick = (value, fallback, max) => String(value || fallback).trim().slice(0, max);
+  const track = pick(raw.track, MUSIC_DEFAULTS.track, 120);
+  return {
+    label: pick(raw.label, MUSIC_DEFAULTS.label, 40),
+    track: MUSIC_SPOTIFY_URI.test(track) ? track : MUSIC_DEFAULTS.track,
+    artist: pick(raw.artist, MUSIC_DEFAULTS.artist, 80),
+    speakerEntity: /^media_player\.[a-z0-9_]+$/i.test(raw.speaker_entity || '')
+      ? raw.speaker_entity
+      : MUSIC_DEFAULTS.speaker_entity,
+    spotifyEntity: /^media_player\.spotify_[a-z0-9_]+$/i.test(raw.spotify_entity || '')
+      ? raw.spotify_entity
+      : '',
+    source: pick(raw.source, '', 80),
+  };
+}
+
+function serviceNames(services, domain) {
+  const entry = (services || []).find((item) => item && item.domain === domain);
+  if (!entry) return [];
+  return Array.isArray(entry.services) ? entry.services : Object.keys(entry.services || {});
+}
+
+function buildMusic(states, services) {
+  const cfg = musicConfig();
+  const byId = new Map((states || []).map((s) => [s.entity_id, s]));
+  const speaker = byId.get(cfg.speakerEntity);
+  const spotify = cfg.spotifyEntity
+    ? byId.get(cfg.spotifyEntity)
+    : (states || []).find((s) => s.entity_id.startsWith('media_player.spotify_'));
+  // Spotcast starts the Spotify Cast app on an idle Google speaker. The official
+  // Spotify integration only knows devices that Spotify already lists.
+  const provider = serviceNames(services, 'spotcast').includes('play_media') ? 'spotcast'
+    : spotify ? 'spotify' : 'none';
+  const player = provider === 'spotify' ? spotify : speaker;
+  const speakerName = (speaker && speaker.attributes && speaker.attributes.friendly_name) || cfg.source || 'Living Room';
+  const attrs = (player && player.attributes) || {};
+  const title = String(attrs.media_title || '');
+  const source = String(attrs.source || '');
+  const app = String(attrs.app_name || '');
+  const sources = Array.isArray(attrs.source_list) ? attrs.source_list.slice(0, 40) : [];
+  const thisTrack = /dance mode/i.test(title);
+  const spotifyApp = !app || /spotify/i.test(app);
+  const onSpeaker = provider === 'spotcast'
+    ? thisTrack && spotifyApp
+    : thisTrack && (!source || source.toLowerCase() === speakerName.toLowerCase());
+  const playing = provider !== 'none' && !!player && player.state === 'playing' && onSpeaker;
+  const available = !!speaker && speaker.state !== 'unavailable' && speaker.state !== 'unknown';
+  // A non-empty Spotify source list that does not name this speaker is a real
+  // "not available" state. An empty list can mean the speaker is asleep; the
+  // play route wakes it and reads the list again.
+  const sourceMatch = provider !== 'spotify' || !sources.length ||
+    sources.some((name) => {
+      const lower = String(name).toLowerCase();
+      const want = speakerName.toLowerCase();
+      return lower === want || lower.startsWith(want);
+    });
+  let reason = '';
+  if (provider === 'none') reason = 'spotify';
+  else if (!speaker) reason = 'speaker';
+  else if (!available) reason = 'offline';
+  else if (provider === 'spotify' && (!spotify || spotify.state === 'unavailable')) reason = 'spotify-offline';
+  else if (!sourceMatch) reason = 'source';
+  return {
+    configured: provider !== 'none',
+    provider,
+    reason,
+    label: cfg.label,
+    artist: cfg.artist,
+    track: cfg.track,
+    speaker: speakerName,
+    speaker_entity: cfg.speakerEntity,
+    spotify_entity: spotify ? spotify.entity_id : null,
+    source,
+    sources,
+    playing,
+    canPlay: provider !== 'none' && available && reason !== 'spotify-offline' && reason !== 'source',
+  };
+}
+
+// The browser needs only these fields; the route keeps the full state above.
+function musicView(music) {
+  return {
+    configured: music.configured,
+    provider: music.provider,
+    reason: music.reason,
+    label: music.label,
+    artist: music.artist,
+    speaker: music.speaker,
+    playing: music.playing,
+    canPlay: music.canPlay,
+  };
+}
+
+function musicSource(music, cfg) {
+  const wanted = [cfg.source, music.speaker].filter(Boolean).map((name) => String(name).toLowerCase());
+  const sources = Array.isArray(music.sources) ? music.sources : [];
+  const exact = sources.find((name) => wanted.includes(String(name).toLowerCase()));
+  if (exact) return exact;
+  // A Cast name can gain a suffix such as "(2)" after a reboot.
+  return sources.find((name) => wanted.some((want) => String(name).toLowerCase().startsWith(want))) || '';
+}
+
+async function playMusic() {
+  const [states, services] = await Promise.all([ha('/api/states'), ha('/api/services')]);
+  const music = buildMusic(states, services);
+  if (!music.configured) {
+    const error = new Error('Spotify is not set up in Home Assistant.');
+    error.status = 409;
+    error.code = 'not-configured';
+    throw error;
+  }
+  if (!music.canPlay) {
+    const error = new Error(music.reason === 'source'
+      ? 'The living room speaker is not in Spotify yet.'
+      : 'The living room speaker is not available.');
+    error.status = 409;
+    throw error;
+  }
+  const cfg = musicConfig();
+  if (music.provider === 'spotcast') {
+    await ha('/api/services/spotcast/play_media', {
+      method: 'POST',
+      timeout: 30_000,
+      body: JSON.stringify({
+        media_player: { entity_id: cfg.speakerEntity },
+        spotify_uri: cfg.track,
+        data: { track_context: 'track' },
+      }),
+    });
+  } else {
+    // Wake the Cast speaker first; Spotify only lists a device that is awake.
+    const speakerState = ((states.find((s) => s.entity_id === cfg.speakerEntity)) || {}).state;
+    if (speakerState === 'off') {
+      try {
+        await ha('/api/services/media_player/turn_on', {
+          method: 'POST',
+          body: JSON.stringify({ entity_id: cfg.speakerEntity }),
+        });
+        await new Promise((resolve) => setTimeout(resolve, 3500));
+      } catch (error) {
+        console.warn('[home] Music speaker wake: ' + error.message);
+      }
+    }
+    // The source list can change when the speaker wakes, so read it again.
+    const fresh = buildMusic(await ha('/api/states'), services);
+    const source = musicSource(fresh, cfg);
+    if (!source) {
+      const error = new Error('The living room speaker is not a Spotify device yet.');
+      error.status = 409;
+      throw error;
+    }
+    await ha('/api/services/media_player/select_source', {
+      method: 'POST',
+      body: JSON.stringify({ entity_id: fresh.spotify_entity, source }),
+    });
+    await ha('/api/services/media_player/play_media', {
+      method: 'POST',
+      body: JSON.stringify({
+        entity_id: fresh.spotify_entity,
+        media_content_id: cfg.track,
+        media_content_type: 'track',
+      }),
+    });
+  }
+  invalidateCache();
+  return { ok: true, provider: music.provider, speaker: music.speaker };
 }
 
 // Home Assistant image proxies need the token, so the browser loads them from this server.
@@ -867,7 +1600,7 @@ async function haImage(path) {
 }
 
 async function mediaArtwork(entityId) {
-  if (!/^media_player\.[a-z0-9_]+$/i.test(entityId)) throw badRequest('Unknown media player');
+  if (!allowedMediaIds().includes(entityId)) throw badRequest('Unknown media player');
   const state = await ha('/api/states/' + encodeURIComponent(entityId));
   const picture = state && state.attributes && state.attributes.entity_picture;
   if (!picture || typeof picture !== 'string' || picture.slice(0, 5) !== '/api/') {
@@ -876,7 +1609,149 @@ async function mediaArtwork(entityId) {
   return haImage(picture);
 }
 
+// ---------------------------------------------------------------- home controls
+// The Home tab follows the Home 2.0 dashboard. These defaults match that dashboard;
+// .data/family.json can override any of them with a "home" block.
+const HOME_DEFAULTS = {
+  lightSwitches: [
+    { entity_id: 'switch.kitchen_light_switch', name: 'Kitchen' },
+    { entity_id: 'switch.dining_room_light_switch', name: 'Dining Room' },
+    { entity_id: 'switch.living_room_track_lights_living_room_track_lights', name: 'Living Room' },
+    { entity_id: 'switch.pianotracklights', name: 'Piano' },
+  ],
+  lightNames: { 'light.tasmota': "Ezra's Light", 'light.outside_lights_2': 'Outside' },
+  fanSwitches: [{ entity_id: 'switch.bedroomfanoutlet_bedroom_fan_outlet', name: 'Master Bedroom Fan' }],
+  fans: [{ entity_id: 'fan.tasmota', name: "Ezra's Fan" }],
+  alarmEntity: 'alarm_control_panel.alarm',
+  routines: [
+    { id: 'good_night', name: 'Good Night', script: 'script.good_night', icon: 'moon' },
+    { id: 'shared_lights_off', name: 'Shared Lights Off', script: 'script.shared_lights_off', icon: 'bulb' },
+    { id: 'movie_night', name: 'Movie Night', script: 'script.movie_night', icon: 'film' },
+    { id: 'dinner_time', name: 'Dinner Time', script: 'script.dinner_time', icon: 'utensils' },
+  ],
+  napTimer: 'timer.nap_timer',
+  napScript: 'script.nap_time_toggle',
+  frontDoor: {
+    camera: 'camera.front_door_live_view',
+    lastActivity: 'sensor.front_door_last_activity',
+    battery: 'sensor.front_door_battery',
+    chime: 'switch.front_door_in_home_chime',
+    doorbell: 'event.front_door_ding',
+  },
+  safety: {
+    leaks: [
+      { name: 'Kitchen', entity_id: 'binary_sensor.kitchen_water_leak_xs_sensor_water_leak_detected' },
+      { name: 'Kids Bathroom', entity_id: 'binary_sensor.kids_bathroom_water_leak_sensor_water_leak_detected' },
+      { name: 'Basement Water Softener', entity_id: 'binary_sensor.basement_water_softener_leak_detector_water_leak_detected' },
+    ],
+    smoke: 'todo.smoke_detectors',
+  },
+  doors: [
+    { name: 'Ezra', entity_id: 'binary_sensor.ezra_bedroom_door_window_door_is_open' },
+    { name: 'Brynn', entity_id: 'binary_sensor.door_window_sensor_access_control_window_door_is_open_2' },
+  ],
+  outsideLights: 'light.outside_lights_2',
+};
+
+const HOME_ENTITY = {
+  light: /^light\.[a-z0-9_]+$/i,
+  switch: /^switch\.[a-z0-9_]+$/i,
+  fan: /^fan\.[a-z0-9_]+$/i,
+  lock: /^lock\.[a-z0-9_]+$/i,
+  alarm: /^alarm_control_panel\.[a-z0-9_]+$/i,
+  timer: /^timer\.[a-z0-9_]+$/i,
+  script: /^script\.[a-z0-9_]+$/i,
+  camera: /^camera\.[a-z0-9_]+$/i,
+  sensor: /^sensor\.[a-z0-9_]+$/i,
+  binary: /^binary_sensor\.[a-z0-9_]+$/i,
+  event: /^event\.[a-z0-9_]+$/i,
+  todo: /^todo\.[a-z0-9_]+$/i,
+  media: /^media_player\.[a-z0-9_]+$/i,
+  remote: /^remote\.[a-z0-9_]+$/i,
+  inputText: /^input_text\.[a-z0-9_]+$/i,
+};
+
+function validEntity(value, re, fallback) {
+  const id = String(value || '').trim();
+  return re.test(id) ? id : fallback;
+}
+
+function entityMap(value, re, fallback) {
+  if (!Array.isArray(value)) return fallback.slice();
+  const out = value.map((item) => {
+    const raw = typeof item === 'string' ? { entity_id: item } : item;
+    const entity_id = validEntity(raw && raw.entity_id, re, '');
+    if (!entity_id) return null;
+    const name = String((raw && raw.name) || '').trim().slice(0, 40);
+    return name ? { entity_id, name } : { entity_id };
+  }).filter(Boolean);
+  if (!out.length && value.length) return fallback.slice();
+  return out;
+}
+
+function nameMap(value, fallback) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return Object.assign({}, fallback);
+  const out = {};
+  for (const [id, name] of Object.entries(value)) {
+    if (HOME_ENTITY.light.test(id) && typeof name === 'string' && name.trim()) out[id] = name.trim().slice(0, 40);
+  }
+  return out;
+}
+
+function homeConfig() {
+  const raw = family.home && typeof family.home === 'object' ? family.home : {};
+  const fd = raw.front_door && typeof raw.front_door === 'object' ? raw.front_door : {};
+  const safety = raw.safety && typeof raw.safety === 'object' ? raw.safety : {};
+  const leaks = Array.isArray(safety.leaks)
+    ? safety.leaks.map((item) => ({
+        name: String((item && item.name) || '').trim().slice(0, 40),
+        entity_id: validEntity(item && item.entity_id, HOME_ENTITY.binary, ''),
+      })).filter((item) => item.name && item.entity_id)
+    : null;
+  const doors = Array.isArray(raw.doors)
+    ? raw.doors.map((item) => ({
+        name: String((item && item.name) || '').trim().slice(0, 40),
+        entity_id: validEntity(item && item.entity_id, HOME_ENTITY.binary, ''),
+      })).filter((item) => item.name && item.entity_id)
+    : null;
+  const routines = Array.isArray(raw.routines)
+    ? raw.routines.map((item) => ({
+        id: String((item && item.id) || '').trim().slice(0, 40),
+        name: String((item && item.name) || '').trim().slice(0, 40),
+        script: validEntity(item && item.script, HOME_ENTITY.script, ''),
+        icon: String((item && item.icon) || 'bolt').trim().slice(0, 20),
+      })).filter((item) => item.id && item.name && item.script)
+    : null;
+  return {
+    lightSwitches: entityMap(raw.light_switches, HOME_ENTITY.switch, HOME_DEFAULTS.lightSwitches),
+    lightNames: nameMap(raw.light_names, HOME_DEFAULTS.lightNames),
+    fanSwitches: entityMap(raw.fan_switches, HOME_ENTITY.switch, HOME_DEFAULTS.fanSwitches),
+    fans: entityMap(raw.fans, HOME_ENTITY.fan, HOME_DEFAULTS.fans),
+    alarmEntity: validEntity(raw.alarm_entity, HOME_ENTITY.alarm, HOME_DEFAULTS.alarmEntity),
+    routines: routines && (routines.length || !raw.routines.length) ? routines : HOME_DEFAULTS.routines,
+    napTimer: validEntity(raw.nap_timer, HOME_ENTITY.timer, HOME_DEFAULTS.napTimer),
+    napScript: validEntity(raw.nap_script, HOME_ENTITY.script, HOME_DEFAULTS.napScript),
+    frontDoor: {
+      camera: validEntity(fd.camera, HOME_ENTITY.camera, HOME_DEFAULTS.frontDoor.camera),
+      lastActivity: validEntity(fd.last_activity, HOME_ENTITY.sensor, HOME_DEFAULTS.frontDoor.lastActivity),
+      battery: validEntity(fd.battery, HOME_ENTITY.sensor, HOME_DEFAULTS.frontDoor.battery),
+      chime: validEntity(fd.chime, HOME_ENTITY.switch, HOME_DEFAULTS.frontDoor.chime),
+      doorbell: validEntity(fd.doorbell, HOME_ENTITY.event, HOME_DEFAULTS.frontDoor.doorbell),
+    },
+    safety: {
+      leaks: leaks && (leaks.length || !safety.leaks.length) ? leaks : HOME_DEFAULTS.safety.leaks,
+      smoke: validEntity(safety.smoke, HOME_ENTITY.todo, HOME_DEFAULTS.safety.smoke),
+    },
+    doors: doors && (doors.length || !raw.doors.length) ? doors : HOME_DEFAULTS.doors,
+    outsideLights: validEntity(raw.outside_lights, HOME_ENTITY.light, HOME_DEFAULTS.outsideLights),
+  };
+}
+
 function buildDevices(states, areas) {
+  const cfg = homeConfig();
+  const lightSwitches = new Map(cfg.lightSwitches.map((item) => [item.entity_id, item.name || '']));
+  const fanSwitches = new Map(cfg.fanSwitches.map((item) => [item.entity_id, item.name || '']));
+  const fans = new Map(cfg.fans.map((item) => [item.entity_id, item.name || '']));
   // Light groups are left out; their member lights get their own tiles.
   const groups = new Set(states.filter((s) => Array.isArray(s.attributes && s.attributes.entity_id)).map((s) => s.entity_id));
   const devices = [];
@@ -898,11 +1773,53 @@ function buildDevices(states, areas) {
       devices.push({
         id: s.entity_id,
         type: 'light',
-        name: attrs.friendly_name || s.entity_id,
+        name: cfg.lightNames[s.entity_id] || attrs.friendly_name || s.entity_id,
         room: slug(area),
         on,
         level: Math.max(0, Math.min(100, Math.round(raw))),
         dimmable: modes.some((m) => m !== 'onoff') || attrs.brightness != null,
+        available: s.state !== 'unavailable' && s.state !== 'unknown',
+      });
+      addRoom(area);
+    } else if (lightSwitches.has(s.entity_id)) {
+      const on = s.state === 'on';
+      devices.push({
+        id: s.entity_id,
+        type: 'light',
+        name: lightSwitches.get(s.entity_id) || attrs.friendly_name || s.entity_id,
+        room: slug(area),
+        on,
+        level: on ? 100 : 0,
+        dimmable: false,
+        available: s.state !== 'unavailable' && s.state !== 'unknown',
+      });
+      addRoom(area);
+    } else if (fanSwitches.has(s.entity_id)) {
+      const on = s.state === 'on';
+      devices.push({
+        id: s.entity_id,
+        type: 'fan',
+        name: fanSwitches.get(s.entity_id) || attrs.friendly_name || s.entity_id,
+        room: slug(area),
+        on,
+        level: on ? 100 : 0,
+        dimmable: false,
+        available: s.state !== 'unavailable' && s.state !== 'unknown',
+      });
+      addRoom(area);
+    } else if (fans.has(s.entity_id)) {
+      const on = s.state === 'on';
+      const pct = attrs.percentage == null ? null : Number(attrs.percentage);
+      const hasPct = Number.isFinite(pct);
+      const raw = hasPct ? pct : (on ? 100 : 0);
+      devices.push({
+        id: s.entity_id,
+        type: 'fan',
+        name: fans.get(s.entity_id) || attrs.friendly_name || s.entity_id,
+        room: slug(area),
+        on,
+        level: Math.max(0, Math.min(100, Math.round(raw))),
+        dimmable: hasPct || (Number(attrs.supported_features) & 1) === 1,
         available: s.state !== 'unavailable' && s.state !== 'unknown',
       });
       addRoom(area);
@@ -920,6 +1837,214 @@ function buildDevices(states, areas) {
   }
   rooms.sort((a, b) => (a.name === 'Other' ? 1 : b.name === 'Other' ? -1 : a.name.localeCompare(b.name)));
   return { devices, rooms };
+}
+
+function buildAlarm(states) {
+  const cfg = homeConfig();
+  const state = states.find((s) => s.entity_id === cfg.alarmEntity);
+  if (!state) return null;
+  const attrs = state.attributes || {};
+  const features = Number(attrs.supported_features) || 0;
+  const modes = [];
+  if (features & 1) modes.push({ id: 'home', label: 'Home', active: state.state === 'armed_home' });
+  if (features & 2) modes.push({ id: 'away', label: 'Away', active: state.state === 'armed_away' });
+  if (features & 4) modes.push({ id: 'night', label: 'Night', active: state.state === 'armed_night' });
+  if (features & 32) modes.push({ id: 'vacation', label: 'Vacation', active: state.state === 'armed_vacation' });
+  modes.push({ id: 'disarm', label: 'Disarm', active: state.state === 'disarmed' });
+  const labels = {
+    disarmed: 'Disarmed', armed_home: 'Home', armed_away: 'Away', armed_night: 'Night',
+    armed_vacation: 'Vacation', arming: 'Arming', pending: 'Pending', triggered: 'Triggered',
+  };
+  const available = state.state !== 'unavailable' && state.state !== 'unknown';
+  return {
+    entity_id: state.entity_id,
+    name: attrs.friendly_name || 'House Alarm',
+    state: state.state,
+    label: labels[state.state] || (available ? state.state : 'Unavailable'),
+    available,
+    modes,
+  };
+}
+
+function buildHomeRoutines(states) {
+  const cfg = homeConfig();
+  const byId = new Map(states.map((s) => [s.entity_id, s]));
+  return cfg.routines.map((item) => {
+    const script = byId.get(item.script);
+    return {
+      id: item.id,
+      name: item.name,
+      script: item.script,
+      icon: item.icon,
+      available: !!script && script.state !== 'unavailable' && script.state !== 'unknown',
+    };
+  });
+}
+
+function parseDuration(value) {
+  const parts = String(value || '').split(':').map(Number);
+  if (parts.length === 3 && parts.every(Number.isFinite)) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2 && parts.every(Number.isFinite)) return parts[0] * 60 + parts[1];
+  return null;
+}
+
+function buildNapTimer(states) {
+  const cfg = homeConfig();
+  const state = states.find((s) => s.entity_id === cfg.napTimer);
+  if (!state) return null;
+  const attrs = state.attributes || {};
+  let remaining = null;
+  let endsAt = null;
+  if (state.state === 'active' && attrs.finishes_at) {
+    endsAt = attrs.finishes_at;
+    const end = +new Date(endsAt);
+    if (Number.isFinite(end)) remaining = Math.max(0, Math.round((end - Date.now()) / 1000));
+  } else if (state.state === 'paused' && attrs.remaining) {
+    remaining = parseDuration(attrs.remaining);
+  }
+  return {
+    entity_id: state.entity_id,
+    script: cfg.napScript,
+    state: state.state,
+    remaining,
+    endsAt,
+    duration: attrs.duration || '',
+  };
+}
+
+function buildSafety(states) {
+  const cfg = homeConfig();
+  const byId = new Map(states.map((s) => [s.entity_id, s]));
+  const leaks = cfg.safety.leaks.map((item) => {
+    const state = byId.get(item.entity_id);
+    const value = state ? state.state : 'unavailable';
+    return { name: item.name, entity_id: item.entity_id, state: value, active: value === 'on', offline: value !== 'on' && value !== 'off' };
+  });
+  const active = leaks.filter((item) => item.active);
+  const offline = leaks.filter((item) => item.offline);
+  const smokeState = byId.get(cfg.safety.smoke);
+  const smokeRaw = smokeState ? smokeState.state : 'unavailable';
+  const smokeOffline = !smokeState || smokeRaw === 'unavailable' || smokeRaw === 'unknown';
+  const smokeDue = smokeOffline ? 0 : Math.max(0, parseInt(smokeRaw, 10) || 0);
+  let status = 'clear';
+  if (active.length) status = 'leak';
+  else if (offline.length || smokeOffline || smokeDue > 0) status = 'attention';
+  let detail;
+  if (status === 'leak') {
+    const bits = ['Water detected: ' + active.map((item) => item.name).join(', ')];
+    if (offline.length) bits.push('Leak sensor offline: ' + offline.map((item) => item.name).join(', '));
+    if (smokeOffline) bits.push('Smoke detector list unavailable');
+    else if (smokeDue > 0) bits.push('Smoke checks: ' + smokeDue + ' due');
+    detail = bits.join(' · ');
+  } else if (status === 'attention') {
+    const bits = [];
+    if (offline.length) bits.push('Leak sensor offline: ' + offline.map((item) => item.name).join(', '));
+    if (smokeOffline) bits.push('Smoke detector list unavailable');
+    else if (smokeDue > 0) bits.push('Smoke checks: ' + smokeDue + ' due');
+    detail = bits.join(' · ');
+  } else {
+    detail = leaks.length + ' leak sensor' + (leaks.length === 1 ? '' : 's') + ' dry · Smoke checks: none due';
+  }
+  return { status, detail, leaks, smokeDue, smokeOffline };
+}
+
+function isCameraAvailable(state) {
+  if (!state) return false;
+  const attrs = state.attributes || {};
+  return state.state !== 'unavailable' && state.state !== 'unknown' && attrs.connected !== false;
+}
+
+function doorbellStateKey(state) {
+  return String(state.state) + '|' + String(state.last_changed || '');
+}
+
+// One doorbell press shape for both snapshot and live paths.
+// Ring's last-activity sensor still updates through polling when Ring's push listener is
+// down (a known Home Assistant bug), so a "ding" there is a second press signal.
+function doorbellSignal(entityId, state, checkIgnored = true) {
+  if (!state || !state.state || state.state === 'unknown' || state.state === 'unavailable') return null;
+  const cfg = homeConfig();
+  const attrs = state.attributes || {};
+  if (entityId === cfg.frontDoor.doorbell) {
+    if (attrs.event_type && attrs.event_type !== 'ring') return null;
+  } else if (entityId === cfg.frontDoor.lastActivity) {
+    if (attrs.category !== 'ding') return null;
+  } else {
+    return null;
+  }
+  const pressed = Date.parse(state.state);
+  if (!Number.isFinite(pressed)) return null;
+  if (checkIgnored && push.ignoredDoorbell.get(entityId) === doorbellStateKey(state)) return null;
+  const changed = Date.parse(state.last_changed);
+  return {
+    entity_id: entityId,
+    pressed_at: state.state,
+    detected_at: Number.isFinite(changed) ? state.last_changed : state.state,
+  };
+}
+
+function buildFrontDoor(states) {
+  const cfg = homeConfig();
+  const byId = new Map(states.map((s) => [s.entity_id, s]));
+  const camera = byId.get(cfg.frontDoor.camera);
+  const last = byId.get(cfg.frontDoor.lastActivity);
+  const battery = byId.get(cfg.frontDoor.battery);
+  const chime = byId.get(cfg.frontDoor.chime);
+  const doorbell = byId.get(cfg.frontDoor.doorbell);
+  const batteryValue = battery ? Number(battery.state) : null;
+  const eventPress = doorbellSignal(cfg.frontDoor.doorbell, doorbell);
+  const activityPress = doorbellSignal(cfg.frontDoor.lastActivity, last);
+  let press = eventPress;
+  if (activityPress && (!press || Date.parse(activityPress.detected_at) > Date.parse(press.detected_at))) {
+    // Keep the first report of a press. A later poll for the same ring must not make an old
+    // press look new again.
+    const sameSecond = press && Math.floor(Date.parse(activityPress.pressed_at) / 1000) ===
+      Math.floor(Date.parse(press.pressed_at) / 1000);
+    if (!sameSecond) press = activityPress;
+  }
+  return {
+    camera: {
+      id: cfg.frontDoor.camera,
+      name: (camera && camera.attributes && camera.attributes.friendly_name) || 'Front Door',
+      available: isCameraAvailable(camera),
+    },
+    lastActivity: last ? last.state : null,
+    battery: Number.isFinite(batteryValue) ? Math.round(batteryValue) : null,
+    chime: chime ? {
+      entity_id: cfg.frontDoor.chime,
+      on: chime.state === 'on',
+      available: chime.state !== 'unavailable' && chime.state !== 'unknown',
+    } : null,
+    doorbell: {
+      entity_id: press ? press.entity_id : cfg.frontDoor.doorbell,
+      lastPressed: press ? press.pressed_at : null,
+      detectedAt: press ? press.detected_at : null,
+      windowMs: DOORBELL_FRESH_MS,
+    },
+  };
+}
+
+function buildHouse(states, devices, alarm) {
+  const cfg = homeConfig();
+  const byId = new Map(states.map((s) => [s.entity_id, s]));
+  const locks = devices.filter((d) => d.type === 'lock');
+  const unlocked = locks.filter((d) => !d.locked).map((d) => d.name);
+  const doors = cfg.doors.map((item) => {
+    const state = byId.get(item.entity_id);
+    return {
+      name: item.name,
+      entity_id: item.entity_id,
+      open: !!state && state.state === 'on',
+      available: !!state && state.state !== 'unavailable' && state.state !== 'unknown',
+    };
+  });
+  const outside = byId.get(cfg.outsideLights);
+  return {
+    alarm: alarm ? { state: alarm.state, label: alarm.label, available: alarm.available } : null,
+    locks: { total: locks.length, locked: locks.length > 0 && locks.every((d) => d.locked), unlocked },
+    doors,
+    outsideLights: { entity_id: cfg.outsideLights, on: !!outside && outside.state === 'on', available: !!outside && outside.state !== 'unavailable' && outside.state !== 'unknown' },
+  };
 }
 
 // ---------------------------------------------------------------- picture of the day
@@ -1275,44 +2400,761 @@ function piholeErrorText(error) {
   return 'Pi-hole did not answer.';
 }
 
-async function buildSnapshot() {
-  if (!HA_TOKEN) throw new Error('HA_TOKEN is not set in dashboard/.env');
-  const [config, states, photos, familyPhotos] = await Promise.all([
-    ha('/api/config'), ha('/api/states'), pressPhotos(), immichPhotos(),
-  ]);
-  const timeZone = (config && config.time_zone) || 'America/New_York';
-  const byId = new Map(states.map((s) => [s.entity_id, s]));
-  const people = buildPeople(states);
-  const calendars = Array.isArray(family.calendars) ? family.calendars.filter((c) => c && c.entity_id) : [];
-  const weatherId = (family.weather_entity) || 'weather.home';
-  const [events, hourly, daily, areas] = await Promise.all([
-    buildEvents(calendars, people, timeZone),
+function calendarConfig() {
+  return Array.isArray(family.calendars) ? family.calendars.filter((c) => c && c.entity_id) : [];
+}
+
+// The meal planner calendar feeds the Today dinner card. family.meal_calendar can name
+// another calendar entity; otherwise use the standard Meals calendar.
+function mealCalendarConfig() {
+  const calendars = calendarConfig();
+  const wanted = String(family.meal_calendar || '').trim();
+  if (wanted) {
+    const named = calendars.find((c) => c.entity_id === wanted);
+    if (named) return named;
+  }
+  return calendars.find((c) => c.entity_id === 'calendar.meal_planner') ||
+    calendars.find((c) => /meal|dinner/i.test(String(c.name || '') + ' ' + c.entity_id)) || null;
+}
+
+function buildDinner(events, timeZone) {
+  const calendar = mealCalendarConfig();
+  const p = dayParts(new Date(), timeZone);
+  const date = p.y + '-' + pad2(p.m) + '-' + pad2(p.d);
+  if (!calendar) {
+    return { configured: false, date, meal: '', rawTitle: '', allDay: false, time: '', calendarColor: '' };
+  }
+  const meta = calendarMeta(calendar);
+  const start = +new Date(addDays(new Date(), timeZone, 0));
+  const end = +new Date(addDays(new Date(), timeZone, 1));
+  const today = events
+    .filter((e) => e.calendar === calendar.entity_id && +new Date(e.start) < end && +new Date(e.end) > start)
+    .sort((a, b) => +new Date(a.start) - +new Date(b.start) || (a.allDay === b.allDay ? 0 : a.allDay ? -1 : 1));
+  const dinners = today.filter((e) => /^\s*(dinner|supper)\b/i.test(e.title || ''));
+  const pick = dinners[0] || today[0] || null;
+  const rawTitle = pick ? String(pick.title || '').trim() : '';
+  const meal = rawTitle.replace(/^\s*(dinner|supper)\s*[:\-–—]\s*/i, '').trim() || rawTitle;
+  return {
+    configured: true,
+    calendar: calendar.entity_id,
+    calendarName: meta.name,
+    calendarColor: meta.color,
+    date,
+    meal,
+    rawTitle,
+    allDay: pick ? !!pick.allDay : false,
+    time: pick && !pick.allDay ? pick.start : '',
+  };
+}
+
+function calendarRange(timeZone) {
+  const now = new Date();
+  return {
+    start: dayStart(now, timeZone),
+    end: addDays(now, timeZone, 62),
+    key: dayStart(now, timeZone),
+  };
+}
+
+function sortEvents(events) {
+  return events.slice().sort((a, b) => +new Date(a.start) - +new Date(b.start));
+}
+
+function currentTimeZone() {
+  return (slowCache.data && slowCache.data.timeZone) || push.timeZone || 'America/New_York';
+}
+
+function calendarEventsFromMap() {
+  return sortEvents(Array.from(calendarCache.byCalendar.values()).flat());
+}
+
+async function ensureCalendarEvents(people, timeZone, force) {
+  const calendars = calendarConfig();
+  if (!calendars.length) {
+    calendarCache.byCalendar = new Map();
+    calendarCache.events = [];
+    calendarCache.restAt = Date.now();
+    calendarCache.rangeStart = '';
+    return calendarCache.events;
+  }
+  const range = calendarRange(timeZone);
+  if (calendarCache.rangeStart && calendarCache.rangeStart !== range.key) force = true;
+  if (!force) {
+    const allSubscribed = calendars.every((c) => calendarCache.liveBySub.has(c.entity_id));
+    if (push.enabled && push.state === 'connected' && allSubscribed) return calendarCache.events;
+    const ttl = push.enabled && push.state === 'connected' ? CALENDAR_TTL_MS : CACHE_MS;
+    if (calendarCache.restAt && Date.now() - calendarCache.restAt < ttl && calendarCache.rangeStart === range.key) {
+      return calendarCache.events;
+    }
+  }
+  if (calendarCache.loading) return calendarCache.loading;
+  const versions = new Map(calendars.map((c) => [c.entity_id, calendarCache.subVersion.get(c.entity_id) || 0]));
+  let p;
+  p = buildEvents(calendars, people, timeZone).then((results) => {
+    const grouped = new Map(calendars.map((c) => [c.entity_id, []]));
+    const failed = new Set();
+    results.forEach((result) => {
+      if (result.failed) failed.add(result.calendar);
+      else grouped.set(result.calendar, result.events);
+    });
+    const configured = new Set(calendars.map((c) => c.entity_id));
+    for (const id of Array.from(calendarCache.byCalendar.keys())) {
+      if (!configured.has(id)) calendarCache.byCalendar.delete(id);
+    }
+    for (const calendar of calendars) {
+      const id = calendar.entity_id;
+      // A subscription event can arrive while the REST fetch is in flight. Keep it.
+      if ((calendarCache.subVersion.get(id) || 0) !== versions.get(id)) continue;
+      // A failed fetch keeps the last good list instead of clearing the calendar.
+      if (failed.has(id)) continue;
+      calendarCache.byCalendar.set(id, grouped.get(id) || []);
+    }
+    calendarCache.events = calendarEventsFromMap();
+    calendarCache.restAt = Date.now();
+    calendarCache.rangeStart = range.key;
+    return calendarCache.events;
+  }).finally(() => {
+    if (calendarCache.loading === p) calendarCache.loading = null;
+  });
+  calendarCache.loading = p;
+  return p;
+}
+
+function applyCalendarSubscription(entityId, rawEvents) {
+  const calendar = calendarConfig().find((c) => c.entity_id === entityId);
+  if (!calendar) return;
+  push.lastEventAt = Date.now();
+  const previous = calendarCache.byCalendar.get(entityId) || [];
+  if (!Array.isArray(rawEvents)) {
+    // Home Assistant sends null when the calendar cannot read its events.
+    // Keep the last good list and check by REST instead of clearing the calendar.
+    console.warn('[home] Calendar ' + entityId + ' update failed; keeping the last good events.');
+    if (previous.length) scheduleCalendarRefresh();
+    return;
+  }
+  const timeZone = currentTimeZone();
+  const people = buildPeople(statesArray());
+  const meta = calendarMeta(calendar);
+  const list = rawEvents
+    .map((event, index) => normalizeEvent(event, calendar, people, index, timeZone, meta))
+    .filter(Boolean);
+  if (!list.length && previous.length) {
+    // An empty update can come from a temporary fetch error; verify by REST
+    // before clearing events that were just on screen.
+    scheduleCalendarRefresh();
+    return;
+  }
+  calendarCache.subVersion.set(entityId, (calendarCache.subVersion.get(entityId) || 0) + 1);
+  const before = JSON.stringify(previous);
+  const after = JSON.stringify(list);
+  calendarCache.byCalendar.set(entityId, list);
+  calendarCache.liveBySub.add(entityId);
+  if (!calendarCache.rangeStart) calendarCache.rangeStart = calendarRange(timeZone).key;
+  if (before === after) return;
+  calendarCache.events = calendarEventsFromMap();
+  queuePushRefresh(['events']);
+}
+
+async function refreshCalendarsREST() {
+  const calendars = calendarConfig();
+  if (!calendars.length || !HA_TOKEN) return;
+  const timeZone = currentTimeZone();
+  const people = buildPeople(statesArray());
+  const before = JSON.stringify(calendarCache.events);
+  try {
+    const events = await ensureCalendarEvents(people, timeZone, true);
+    if (JSON.stringify(events) !== before && push.enabled && cache.data) queuePushRefresh(['events']);
+  } catch (error) {
+    console.warn('[home] Calendar refresh: ' + error.message);
+  }
+}
+
+function scheduleCalendarRefresh() {
+  if (!push.enabled) return;
+  if (calendarRefreshTimer) clearTimeout(calendarRefreshTimer);
+  calendarRefreshTimer = setTimeout(() => {
+    calendarRefreshTimer = null;
+    refreshCalendarsREST();
+  }, PUSH_DEBOUNCE_MS);
+  if (calendarRefreshTimer.unref) calendarRefreshTimer.unref();
+}
+
+async function loadSlowData() {
+  const weatherId = family.weather_entity || 'weather.home';
+  const old = slowCache.data;
+  const [config, services, photos, familyPhotos, hourly, daily, areas] = await Promise.all([
+    ha('/api/config'),
+    // The music button uses a service list to tell Spotcast from the Spotify integration.
+    ha('/api/services').catch((error) => {
+      console.warn('[home] Music services: ' + error.message);
+      return old ? old.services : [];
+    }),
+    pressPhotos(),
+    immichPhotos(),
     forecast(weatherId, 'hourly'),
     forecast(weatherId, 'daily'),
     fetchAreas(),
   ]);
-  const control = buildDevices(states, areas);
+  const timeZone = (config && config.time_zone) || 'America/New_York';
+  push.timeZone = timeZone;
+  return { timeZone, services, photos: photos.concat(familyPhotos), hourly, daily, areas };
+}
+
+function ensureSlow(force) {
+  if (!force && slowCache.data && Date.now() - slowCache.at < SLOW_TTL_MS) return Promise.resolve(slowCache.data);
+  if (slowCache.loading) return slowCache.loading;
+  let p;
+  p = loadSlowData().then((data) => {
+    slowCache.data = data;
+    slowCache.at = Date.now();
+    return data;
+  }).catch((error) => {
+    if (slowCache.data) {
+      console.warn('[home] Slow data refresh: ' + error.message + '; keeping the last values.');
+      slowCache.at = Date.now();
+      return slowCache.data;
+    }
+    throw error;
+  }).finally(() => {
+    if (slowCache.loading === p) slowCache.loading = null;
+  });
+  slowCache.loading = p;
+  return p;
+}
+
+function statesArray() {
+  return Array.from(push.shadow.values());
+}
+
+function setShadowStates(states, sinceSeq) {
+  if (sinceSeq == null) {
+    push.shadow = new Map((states || []).map((s) => [s.entity_id, s]));
+  } else {
+    const fresh = new Set();
+    (states || []).forEach((state) => {
+      fresh.add(state.entity_id);
+      // Keep a WebSocket event that arrived while the REST fetch was in flight.
+      if ((push.entitySeq.get(state.entity_id) || 0) > sinceSeq) return;
+      push.shadow.set(state.entity_id, state);
+    });
+    for (const id of Array.from(push.shadow.keys())) {
+      if (fresh.has(id)) continue;
+      if ((push.entitySeq.get(id) || 0) > sinceSeq) continue;
+      push.shadow.delete(id);
+    }
+  }
+  push.statesReady = true;
+  push.lastSyncAt = Date.now();
+}
+
+function assembleSnapshot(states, slow, events) {
+  const timeZone = slow.timeZone;
+  const byId = new Map(states.map((s) => [s.entity_id, s]));
+  const people = buildPeople(states);
+  const weatherId = family.weather_entity || 'weather.home';
+  const control = buildDevices(states, slow.areas);
+  const alarm = buildAlarm(states);
   return {
     source: 'live',
     updated: new Date().toISOString(),
     timezone: timeZone,
     people,
     events,
-    weather: buildWeather(byId.get(weatherId), hourly, daily, timeZone),
+    weather: buildWeather(byId.get(weatherId), slow.hourly, slow.daily, timeZone),
     home: buildHome(control.devices),
     control,
+    alarm,
+    house: buildHouse(states, control.devices, alarm),
+    homeRoutines: buildHomeRoutines(states),
+    napTimer: buildNapTimer(states),
+    safety: buildSafety(states),
+    frontDoor: buildFrontDoor(states),
     cameras: buildCameras(states),
     media: buildMedia(states),
-    photos: photos.concat(familyPhotos),
+    mediaPlayers: buildMediaPlayers(states),
+    chores: buildTodayChores(states),
+    dinner: buildDinner(events, timeZone),
+    shopping: shoppingView(),
+    music: musicView(buildMusic(states, slow.services)),
+    photos: slow.photos,
   };
+}
+
+async function buildSnapshot() {
+  if (!HA_TOKEN) throw new Error('HA_TOKEN is not set in dashboard/.env');
+  const seq = push.eventSeq;
+  const [states, slow] = await Promise.all([ha('/api/states'), ensureSlow(false)]);
+  setShadowStates(states, seq);
+  const current = statesArray();
+  const events = await ensureCalendarEvents(buildPeople(current), slow.timeZone);
+  await refreshShoppingFromHA({ throttleMs: SHOPPING_READ_TTL_MS }).catch(noteShoppingError);
+  return assembleSnapshot(statesArray(), slow, events);
+}
+
+async function buildPushSnapshot() {
+  const states = statesArray();
+  let slow = slowCache.data;
+  if (!slow) slow = await ensureSlow(false);
+  else if (Date.now() - slowCache.at >= SLOW_TTL_MS && !slowCache.loading) {
+    ensureSlow(false).catch((error) => console.warn('[home] Slow refresh: ' + error.message));
+  }
+  const events = await ensureCalendarEvents(buildPeople(states), slow.timeZone);
+  return assembleSnapshot(states, slow, events);
 }
 
 async function snapshot() {
   if (cache.data && Date.now() - cache.at < CACHE_MS) return cache.data;
-  const data = await buildSnapshot();
-  cache.data = data;
-  cache.at = Date.now();
-  return data;
+  let data = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const gen = cache.gen;
+    data = await buildSnapshot();
+    // A control call can invalidate the cache while this snapshot is in flight.
+    // Build once more when that happens, instead of returning the older state.
+    if (gen !== cache.gen) continue;
+    cache.data = stampSnapshot(data);
+    cache.at = Date.now();
+    return cache.data;
+  }
+  return stampSnapshot(data);
+}
+
+// ---------------------------------------------------------------- Home Assistant push
+// One WebSocket from this server to Home Assistant. Relevant state changes update the
+// in-memory state map and mark the snapshot dirty. A short debounce merges bursts.
+function watchedSections(entityId) {
+  if (!entityId) return [];
+  if (push.sections.has(entityId)) return push.sections.get(entityId);
+  const cfg = homeConfig();
+  const sections = [];
+  const add = (name) => { if (sections.indexOf(name) < 0) sections.push(name); };
+  if (/^light\./i.test(entityId)) { add('control'); add('home'); add('house'); }
+  if (/^lock\./i.test(entityId)) { add('control'); add('home'); add('house'); }
+  if (/^fan\./i.test(entityId)) { add('control'); add('home'); }
+  if (/^switch\./i.test(entityId)) {
+    if (cfg.lightSwitches.some((x) => x.entity_id === entityId) || cfg.fanSwitches.some((x) => x.entity_id === entityId)) {
+      add('control'); add('home');
+    }
+    if (cfg.frontDoor.chime === entityId) add('frontDoor');
+  }
+  if (entityId === cfg.alarmEntity) { add('alarm'); add('house'); }
+  if (cfg.safety.leaks.some((x) => x.entity_id === entityId) || entityId === cfg.safety.smoke) add('safety');
+  if (cfg.doors.some((x) => x.entity_id === entityId)) add('house');
+  if (entityId === cfg.frontDoor.camera || entityId === cfg.frontDoor.lastActivity ||
+      entityId === cfg.frontDoor.battery || entityId === cfg.frontDoor.chime ||
+      entityId === cfg.frontDoor.doorbell) add('frontDoor');
+  if (entityId === cfg.napTimer || entityId === cfg.napScript) add('napTimer');
+  if (cfg.routines.some((x) => x.script === entityId)) add('homeRoutines');
+  if (entityId === todayChoresConfig()) add('chores');
+  if (entityId === (family.weather_entity || 'weather.home')) add('weather');
+  if (allowedMediaIds().includes(entityId) || mediaPlayersConfig().some((x) => x.remote === entityId)) {
+    add('media'); add('mediaPlayers');
+  }
+  const music = musicConfig();
+  if (entityId === music.speakerEntity || (music.spotifyEntity && entityId === music.spotifyEntity) || /^media_player\.spotify_/i.test(entityId)) add('music');
+  if (/^camera\./i.test(entityId)) { add('cameras'); add('frontDoor'); }
+  const people = Array.isArray(family.people) && family.people.length
+    ? family.people.map((p) => p && p.entity_id).filter(Boolean)
+    : null;
+  if ((people && people.includes(entityId)) || (!people && /^person\./i.test(entityId))) add('people');
+  push.sections.set(entityId, sections);
+  return sections;
+}
+
+function queuePushRefresh(changed, delay) {
+  if (!push.enabled) return;
+  (changed || []).forEach((section) => push.changed.add(section));
+  if (push.rebuilding) { push.dirty = true; return; }
+  if (push.timer) clearTimeout(push.timer);
+  push.timer = setTimeout(() => {
+    push.timer = null;
+    runPushRefresh();
+  }, delay == null ? PUSH_DEBOUNCE_MS : delay);
+  if (push.timer.unref) push.timer.unref();
+}
+
+function sendStreamEvent(name, payload) {
+  if (!push.clients.size) return;
+  const note = 'event: ' + name + '\ndata: ' + JSON.stringify(payload) + '\n\n';
+  push.clients.forEach((res) => {
+    try { res.write(note); } catch (error) { push.clients.delete(res); }
+  });
+}
+
+function broadcastSnapshot(changed, snapshotData) {
+  sendStreamEvent('snapshot', {
+    revision: snapshotData.revision,
+    updated: snapshotData.updated,
+    changed: changed || [],
+  });
+}
+
+function isFreshDoorbellTime(value, now) {
+  const at = Date.parse(value);
+  return Number.isFinite(at) && Math.abs(now - at) <= DOORBELL_FRESH_MS;
+}
+
+// A doorbell press is a state change to a fresh ISO timestamp on the Ring ding event
+// entity or a fresh "ding" on the front-door last-activity sensor.
+// Ignore old restored timestamps, unchanged states, recovery of an old press, and non-ring events.
+function doorbellPressFromChange(data, now) {
+  if (!data || !data.entity_id) return null;
+  const next = data.new_state;
+  const old = data.old_state;
+  if (!next || !next.state || next.state === 'unknown' || next.state === 'unavailable') return null;
+  if (old && old.state === next.state) return null;
+  const press = doorbellSignal(data.entity_id, next);
+  if (!press) return null;
+  if (!isFreshDoorbellTime(press.pressed_at, now) && !isFreshDoorbellTime(next.last_changed, now)) return null;
+  // A stale ding that comes back when an entity recovers is not a new press.
+  if (old && (old.state === 'unavailable' || old.state === 'unknown') && !isFreshDoorbellTime(press.pressed_at, now)) return null;
+  return press;
+}
+
+function broadcastDoorbell(press) {
+  const cfg = homeConfig();
+  const cameraId = cfg.frontDoor.camera;
+  const camera = push.shadow.get(cameraId);
+  sendStreamEvent('doorbell', {
+    entity_id: press.entity_id,
+    pressed_at: press.pressed_at,
+    detected_at: press.detected_at,
+    at: new Date().toISOString(),
+    windowMs: DOORBELL_FRESH_MS,
+    camera: {
+      id: cameraId,
+      available: isCameraAvailable(camera),
+    },
+  });
+}
+
+async function runPushRefresh() {
+  if (!push.enabled || push.rebuilding) {
+    if (push.rebuilding) push.dirty = true;
+    return;
+  }
+  if (!cache.data || !push.statesReady) {
+    push.changed.clear();
+    return;
+  }
+  push.rebuilding = true;
+  const changed = Array.from(push.changed);
+  push.changed.clear();
+  const gen = cache.gen;
+  try {
+    const data = await buildPushSnapshot();
+    // An action can clear the cache while this build runs. Do not cache old state;
+    // the action's own refresh or the next event builds a fresh snapshot.
+    if (gen !== cache.gen || !cache.data) return;
+    cache.data = stampSnapshot(data);
+    cache.at = Date.now();
+    cache.gen++;
+    broadcastSnapshot(changed, cache.data);
+  } catch (error) {
+    console.warn('[home] Push snapshot: ' + error.message);
+  } finally {
+    push.rebuilding = false;
+    if (push.dirty) {
+      push.dirty = false;
+      queuePushRefresh([], 0);
+    }
+  }
+}
+
+function nextWsId() {
+  wsSeq += 1;
+  return wsSeq;
+}
+
+function sendWs(socket, message) {
+  if (!socket || socket.readyState !== 1) return false;
+  try {
+    socket.send(JSON.stringify(message));
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+function wsText(data) {
+  if (typeof data === 'string') return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  return String(data);
+}
+
+function onHaStateChanged(entityId, newState) {
+  if (!entityId) return;
+  push.lastEventAt = Date.now();
+  push.eventSeq += 1;
+  push.entitySeq.set(entityId, push.eventSeq);
+  if (newState) push.shadow.set(entityId, newState);
+  else push.shadow.delete(entityId);
+  if (!push.statesReady) return;
+  if (/^calendar\./i.test(entityId) && calendarConfig().some((c) => c.entity_id === entityId)) {
+    // A calendar event subscription handles this when it works. Without one, refresh by REST.
+    if (!calendarCache.liveBySub.has(entityId)) scheduleCalendarRefresh();
+    return;
+  }
+  const sections = watchedSections(entityId);
+  if (sections.length) queuePushRefresh(sections);
+}
+
+function handleStateEvent(event) {
+  if (!event || event.event_type !== 'state_changed') return;
+  const data = event.data || {};
+  onHaStateChanged(data.entity_id, data.new_state);
+  const press = doorbellPressFromChange(data, Date.now());
+  if (!press) {
+    // Keep an ignored old or restored press out of the snapshot fallback too. Do not mark
+    // an unchanged state: an attribute-only update must keep an accepted press in the snapshot.
+    const next = data.new_state;
+    const changed = next && next.state && (!data.old_state || data.old_state.state !== next.state);
+    if (changed && doorbellSignal(data.entity_id, next, false)) {
+      push.ignoredDoorbell.set(data.entity_id, doorbellStateKey(next));
+    }
+    return;
+  }
+  push.ignoredDoorbell.delete(data.entity_id);
+  // The Ring event entity and activity sensor can report the same press. Send it once.
+  const pressSec = Math.floor(Date.parse(press.pressed_at) / 1000);
+  if (pressSec === push.lastDoorbellPressSec) return;
+  push.lastDoorbellPressSec = pressSec;
+  broadcastDoorbell(press);
+}
+
+async function subscribeCalendars(socket) {
+  const calendars = calendarConfig();
+  if (!calendars.length || push.calendarWsUnsupported) return;
+  let timeZone = push.timeZone || (slowCache.data && slowCache.data.timeZone) || '';
+  if (!timeZone) {
+    try {
+      const config = await ha('/api/config');
+      if (push.ws !== socket) return;
+      timeZone = (config && config.time_zone) || 'America/New_York';
+      push.timeZone = timeZone;
+    } catch (error) {
+      timeZone = 'America/New_York';
+    }
+  }
+  const range = calendarRange(timeZone);
+  calendars.forEach((calendar) => {
+    if (push.ws !== socket || push.calendarWsUnsupported) return;
+    const id = nextWsId();
+    calendarSubs.set(id, { entity_id: calendar.entity_id, active: false });
+    sendWs(socket, {
+      id,
+      type: 'calendar/event/subscribe',
+      entity_id: calendar.entity_id,
+      start: range.start,
+      end: range.end,
+    });
+  });
+}
+
+function resubscribeCalendars() {
+  if (!push.ws || push.state !== 'connected') return;
+  const socket = push.ws;
+  calendarSubs.forEach((sub, id) => {
+    sendWs(socket, { id: nextWsId(), type: 'unsubscribe_events', subscription: id });
+  });
+  calendarSubs.clear();
+  calendarCache.liveBySub.clear();
+  subscribeCalendars(socket).catch((error) => console.warn('[home] Calendar resubscribe: ' + error.message));
+}
+
+async function onPushReady(socket) {
+  const seq = push.eventSeq;
+  try {
+    const states = await ha('/api/states');
+    if (push.ws !== socket) return;
+    setShadowStates(states, seq);
+  } catch (error) {
+    if (push.ws === socket) {
+      push.lastError = 'State sync failed: ' + error.message;
+      console.warn('[home] Push state sync: ' + error.message);
+    }
+  }
+  if (push.ws !== socket) return;
+  await subscribeCalendars(socket);
+  if (push.ws !== socket) return;
+  refreshShoppingFromHA({ force: true }).catch(noteShoppingError);
+  if (cache.data) queuePushRefresh(['sync'], 0);
+}
+
+function handleWsMessage(socket, msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'auth_required') {
+    sendWs(socket, { type: 'auth', access_token: HA_TOKEN });
+    return;
+  }
+  if (msg.type === 'auth_ok') {
+    push.state = 'connected';
+    push.reconnectIndex = 0;
+    push.authFailed = false;
+    push.calendarWsUnsupported = false;
+    push.lastConnectedAt = Date.now();
+    push.lastError = '';
+    stateSubId = nextWsId();
+    sendWs(socket, { id: stateSubId, type: 'subscribe_events', event_type: 'state_changed' });
+    shoppingSubId = nextWsId();
+    sendWs(socket, { id: shoppingSubId, type: 'subscribe_events', event_type: 'shopping_list_updated' });
+    onPushReady(socket).catch((error) => console.warn('[home] Push ready: ' + error.message));
+    return;
+  }
+  if (msg.type === 'auth_invalid') {
+    push.authFailed = true;
+    push.lastError = 'Home Assistant rejected the HA token for push.';
+    if (!push.authWarned) {
+      push.authWarned = true;
+      console.warn('[home] Push login failed: Home Assistant rejected the HA token. Using snapshots only.');
+    }
+    try { socket.close(); } catch (error) {}
+    return;
+  }
+  if (msg.type === 'ping') {
+    sendWs(socket, { id: msg.id, type: 'pong' });
+    return;
+  }
+  if (msg.type === 'result') {
+    if (msg.id === stateSubId) {
+      if (!msg.success) {
+        push.lastError = 'State subscription failed.';
+        console.warn('[home] Push state subscription failed: ' + (msg.error && msg.error.message ? msg.error.message : 'unknown error'));
+      }
+      return;
+    }
+    if (msg.id === shoppingSubId) {
+      if (!msg.success) {
+        console.warn('[home] Shopping list push unavailable: ' +
+          (msg.error && msg.error.message ? msg.error.message : 'unknown error') + '. Using polling.');
+      }
+      return;
+    }
+    const sub = calendarSubs.get(msg.id);
+    if (!sub) return;
+    if (msg.success) {
+      sub.active = true;
+      return;
+    }
+    calendarSubs.delete(msg.id);
+    if (msg.error && msg.error.code === 'unknown_command') push.calendarWsUnsupported = true;
+    if (!push.calendarWarned) {
+      push.calendarWarned = true;
+      console.warn('[home] Calendar push subscriptions unavailable: ' +
+        (msg.error && msg.error.message ? msg.error.message : 'unknown error') + '. Using REST calendar refresh.');
+    }
+    return;
+  }
+  if (msg.type === 'event') {
+    if (msg.id === stateSubId) {
+      handleStateEvent(msg.event);
+      return;
+    }
+    if (msg.id === shoppingSubId) {
+      onHaShoppingEvent();
+      return;
+    }
+    const sub = calendarSubs.get(msg.id);
+    if (sub) applyCalendarSubscription(sub.entity_id, msg.event && msg.event.events);
+  }
+}
+
+function schedulePushReconnect() {
+  if (!push.enabled) { push.state = 'off'; return; }
+  if (push.reconnectTimer) clearTimeout(push.reconnectTimer);
+  const delays = [1000, 2000, 5000, 15000, 60000];
+  const index = push.authFailed ? delays.length - 1 : Math.min(push.reconnectIndex, delays.length - 1);
+  const delay = delays[index];
+  if (!push.authFailed) push.reconnectIndex = Math.min(push.reconnectIndex + 1, delays.length - 1);
+  push.state = 'reconnecting';
+  push.reconnectTimer = setTimeout(() => {
+    push.reconnectTimer = null;
+    startPush();
+  }, delay);
+  if (push.reconnectTimer.unref) push.reconnectTimer.unref();
+}
+
+function startPush() {
+  if (!push.enabled) { push.state = 'off'; return; }
+  if (push.ws) return;
+  push.state = push.reconnectIndex > 0 ? 'reconnecting' : 'connecting';
+  let socket;
+  try {
+    socket = new WebSocket(HA_WS_URL);
+  } catch (error) {
+    push.lastError = error.message;
+    schedulePushReconnect();
+    return;
+  }
+  push.ws = socket;
+  push.lastMessageAt = Date.now();
+  const authTimer = setTimeout(() => {
+    if (push.ws === socket && push.state !== 'connected') {
+      push.lastError = 'Home Assistant push login timed out.';
+      try { socket.close(); } catch (error) {}
+    }
+  }, 15000);
+  if (authTimer.unref) authTimer.unref();
+  socket.addEventListener('open', () => {
+    if (push.ws === socket) push.lastMessageAt = Date.now();
+  });
+  socket.addEventListener('message', (event) => {
+    if (push.ws !== socket) return;
+    push.lastMessageAt = Date.now();
+    let msg;
+    try { msg = JSON.parse(wsText(event.data)); } catch (error) { return; }
+    handleWsMessage(socket, msg);
+  });
+  socket.addEventListener('error', () => {
+    if (push.ws === socket) push.lastError = 'Home Assistant push connection failed.';
+  });
+  socket.addEventListener('close', () => {
+    clearTimeout(authTimer);
+    if (push.ws !== socket) return;
+    push.ws = null;
+    calendarSubs.clear();
+    calendarCache.liveBySub.clear();
+    stateSubId = 0;
+    shoppingSubId = 0;
+    if (!push.enabled) { push.state = 'off'; return; }
+    push.state = 'reconnecting';
+    schedulePushReconnect();
+  });
+}
+
+function startPushTimers() {
+  const heartbeat = setInterval(() => {
+    if (!push.clients.size) return;
+    push.clients.forEach((res) => {
+      try { res.write(': ping\n\n'); } catch (error) { push.clients.delete(res); }
+    });
+  }, STREAM_HEARTBEAT_MS);
+  if (heartbeat.unref) heartbeat.unref();
+
+  const watchdog = setInterval(() => {
+    if (!push.ws || push.state !== 'connected') return;
+    if (Date.now() - push.lastMessageAt > 90000) {
+      push.lastError = 'No message from Home Assistant in 90 seconds.';
+      try { push.ws.close(); } catch (error) {}
+    }
+  }, 15000);
+  if (watchdog.unref) watchdog.unref();
+
+  const calendarTimer = setInterval(() => {
+    if (!push.enabled || !HA_TOKEN) return;
+    const calendars = calendarConfig();
+    if (!calendars.length) return;
+    const range = calendarRange(currentTimeZone());
+    if (calendarCache.rangeStart && calendarCache.rangeStart !== range.key && push.ws && push.state === 'connected') {
+      resubscribeCalendars();
+    }
+    refreshCalendarsREST();
+  }, CALENDAR_TTL_MS);
+  if (calendarTimer.unref) calendarTimer.unref();
+
+  // Load the list at startup. Screens refresh it on GET and snapshot reads, and push
+  // events refresh it at once when Home Assistant changes.
+  if (HA_TOKEN) refreshShoppingFromHA({ force: true }).catch(noteShoppingError);
 }
 
 async function serveFile(req, res, pathname) {
@@ -1381,7 +3223,8 @@ function badRequest(message) {
   return error;
 }
 
-function readBody(req) {
+function readBody(req, limit) {
+  const max = Number(limit) > 0 ? Number(limit) : 4096;
   return new Promise((resolve, reject) => {
     let text = '';
     let stopped = false;
@@ -1390,7 +3233,7 @@ function readBody(req) {
       // Keep reading a body that is too large, so the error response can still be sent.
       if (stopped) return;
       text += chunk;
-      if (text.length > 4096) {
+      if (text.length > max) {
         stopped = true;
         text = '';
         const error = new Error('Request too large');
@@ -1404,22 +3247,142 @@ function readBody(req) {
 }
 
 async function setDevice(body) {
+  const cfg = homeConfig();
+  if (body && typeof body.script === 'string') {
+    const script = body.script.trim();
+    const allowed = new Set([...cfg.routines.map((item) => item.script), cfg.napScript]);
+    if (!allowed.has(script)) throw badRequest('Unknown routine');
+    await ha('/api/services/script/turn_on', {
+      method: 'POST',
+      body: JSON.stringify({ entity_id: script }),
+    });
+    invalidateCache();
+    return { ok: true };
+  }
   const entityId = String((body && body.entity_id) || '');
   const isLight = /^light\.[a-z0-9_]+$/i.test(entityId);
   const isLock = /^lock\.[a-z0-9_]+$/i.test(entityId);
   const isMedia = /^media_player\.[a-z0-9_]+$/i.test(entityId);
-  if (!isLight && !isLock && !isMedia) throw badRequest('Unknown device');
-  if (isMedia) {
-    if (typeof body.playing !== 'boolean') throw badRequest('Missing player state');
-    await ha('/api/services/media_player/' + (body.playing ? 'media_play' : 'media_pause'), {
+  const isRemote = /^remote\.[a-z0-9_]+$/i.test(entityId);
+  const isSwitch = /^switch\.[a-z0-9_]+$/i.test(entityId);
+  const isFan = /^fan\.[a-z0-9_]+$/i.test(entityId);
+  const isAlarm = /^alarm_control_panel\.[a-z0-9_]+$/i.test(entityId);
+  if (!isLight && !isLock && !isMedia && !isRemote && !isSwitch && !isFan && !isAlarm) throw badRequest('Unknown device');
+  if (isRemote) {
+    const remotes = new Set(mediaPlayersConfig().map((item) => item.remote).filter(Boolean));
+    if (!remotes.has(entityId)) throw badRequest('Unknown remote');
+    const command = String((body && body.command) || '');
+    const allowedCommands = new Set(['home', 'back', 'up', 'down', 'left', 'right', 'select']);
+    if (!allowedCommands.has(command)) throw badRequest('Unknown remote command');
+    await ha('/api/services/remote/send_command', {
+      method: 'POST',
+      body: JSON.stringify({ entity_id: entityId, command }),
+    });
+    invalidateCache();
+    return { ok: true };
+  }
+  if (isAlarm) {
+    if (entityId !== cfg.alarmEntity) throw badRequest('Unknown alarm');
+    const mode = String((body && body.mode) || '');
+    const services = {
+      home: 'alarm_arm_home', away: 'alarm_arm_away', night: 'alarm_arm_night',
+      vacation: 'alarm_arm_vacation', disarm: 'alarm_disarm',
+    };
+    const service = services[mode];
+    if (!service) throw badRequest('Unknown alarm mode');
+    const state = await ha('/api/states/' + encodeURIComponent(entityId));
+    if (!state || state.state === 'unavailable' || state.state === 'unknown') throw badRequest('Alarm is unavailable');
+    const features = Number(state.attributes && state.attributes.supported_features) || 0;
+    const bits = { home: 1, away: 2, night: 4, vacation: 32 };
+    if (mode !== 'disarm' && !(features & bits[mode])) throw badRequest('Alarm mode is not supported');
+    await ha('/api/services/alarm_control_panel/' + service, {
       method: 'POST',
       body: JSON.stringify({ entity_id: entityId }),
     });
-    cache.data = null;
-    cache.at = 0;
+    invalidateCache();
     return { ok: true };
   }
-  if (isLight) {
+  if (isSwitch) {
+    const allowed = new Set([
+      ...cfg.lightSwitches.map((item) => item.entity_id),
+      ...cfg.fanSwitches.map((item) => item.entity_id),
+      cfg.frontDoor.chime,
+    ]);
+    if (!allowed.has(entityId)) throw badRequest('Unknown switch');
+    if (typeof body.on !== 'boolean') throw badRequest('Missing switch state');
+    await ha('/api/services/switch/' + (body.on ? 'turn_on' : 'turn_off'), {
+      method: 'POST',
+      body: JSON.stringify({ entity_id: entityId }),
+    });
+  } else if (isFan) {
+    if (!cfg.fans.some((item) => item.entity_id === entityId)) throw badRequest('Unknown fan');
+    if (typeof body.on !== 'boolean') throw badRequest('Missing fan state');
+    const data = { entity_id: entityId };
+    if (body.on) {
+      if (body.level != null) {
+        const level = Number(body.level);
+        if (!Number.isFinite(level) || level < 1 || level > 100) throw badRequest('Bad fan level');
+        data.percentage = Math.round(level);
+      }
+      await ha('/api/services/fan/turn_on', { method: 'POST', body: JSON.stringify(data) });
+    } else {
+      await ha('/api/services/fan/turn_off', { method: 'POST', body: JSON.stringify(data) });
+    }
+  } else if (isMedia) {
+    if (!allowedMediaIds().includes(entityId)) throw badRequest('Unknown media player');
+    if (body && typeof body.playing === 'boolean') {
+      await ha('/api/services/media_player/' + (body.playing ? 'media_play' : 'media_pause'), {
+        method: 'POST',
+        body: JSON.stringify({ entity_id: entityId }),
+      });
+    } else {
+      const action = String((body && body.action) || '');
+      const services = {
+        turn_on: 'turn_on', turn_off: 'turn_off',
+        volume_up: 'volume_up', volume_down: 'volume_down',
+      };
+      if (action === 'volume_set') {
+        const level = Number(body.volume);
+        if (!Number.isFinite(level) || level < 0 || level > 100) throw badRequest('Bad volume level');
+        const { caps } = await mediaCapabilityState(entityId);
+        if (!caps.canSetVolume) throw badRequest('Volume cannot be set on this player');
+        await ha('/api/services/media_player/volume_set', {
+          method: 'POST',
+          body: JSON.stringify({ entity_id: entityId, volume_level: Math.round(level) / 100 }),
+        });
+      } else if (action === 'select_source') {
+        const source = typeof body.source === 'string' ? body.source : '';
+        if (!source) throw badRequest('Missing source');
+        const { state, caps } = await mediaCapabilityState(entityId);
+        const sources = state && state.attributes && Array.isArray(state.attributes.source_list) ? state.attributes.source_list : [];
+        if (!caps.canSelectSource || !sources.includes(source)) throw badRequest('Source is not available');
+        await ha('/api/services/media_player/select_source', {
+          method: 'POST',
+          body: JSON.stringify({ entity_id: entityId, source }),
+        });
+      } else if (action === 'mute' || action === 'unmute') {
+        const { caps } = await mediaCapabilityState(entityId);
+        if (!caps.canMute) throw badRequest('Mute is not available on this player');
+        await ha('/api/services/media_player/volume_mute', {
+          method: 'POST',
+          body: JSON.stringify({ entity_id: entityId, is_volume_muted: action === 'mute' }),
+        });
+      } else if (services[action]) {
+        if (action === 'volume_up' || action === 'volume_down') {
+          const { caps } = await mediaCapabilityState(entityId);
+          if (!caps.canStepVolume) throw badRequest('Volume steps are not available on this player');
+        }
+        await ha('/api/services/media_player/' + services[action], {
+          method: 'POST',
+          body: JSON.stringify({ entity_id: entityId }),
+        });
+      } else {
+        throw badRequest('Unknown media action');
+      }
+    }
+    invalidateCache();
+    return { ok: true };
+  } else if (isLight) {
     if (typeof body.on !== 'boolean') throw badRequest('Missing light state');
     const data = { entity_id: entityId };
     if (body.on) {
@@ -1434,10 +3397,12 @@ async function setDevice(body) {
     }
   } else {
     if (typeof body.locked !== 'boolean') throw badRequest('Missing lock state');
-    await ha('/api/services/lock/' + (body.locked ? 'lock' : 'unlock'), { method: 'POST', body: JSON.stringify({ entity_id: entityId }) });
+    await ha('/api/services/lock/' + (body.locked ? 'lock' : 'unlock'), {
+      method: 'POST',
+      body: JSON.stringify({ entity_id: entityId }),
+    });
   }
-  cache.data = null;
-  cache.at = 0;
+  invalidateCache();
   return { ok: true };
 }
 
@@ -1457,6 +3422,7 @@ const server = createServer(async (req, res) => {
   // Compare in lower case: the Mac file system serves /INDEX.HTML from index.html.
   const lowerPath = pathname.toLowerCase();
   const protectedPath = lowerPath === '/' || lowerPath === '/index.html' ||
+    lowerPath === '/shop' || lowerPath === '/shop.html' ||
     lowerPath === '/api' || lowerPath.startsWith('/api/') || !extname(lowerPath);
   if (!isLocalRequest(req) && ACCESS_KEY && protectedPath) {
     const supplied = req.headers['x-homehq-key'] || url.searchParams.get('key') || '';
@@ -1488,11 +3454,45 @@ const server = createServer(async (req, res) => {
       return;
     }
     try {
-      json(res, 200, await snapshot());
+      const data = await snapshot();
+      json(res, 200, Object.assign({}, data, { serverTime: new Date().toISOString() }));
     } catch (error) {
       console.error('[home] ' + error.message);
       json(res, 502, { error: 'Home Assistant is not reachable.' });
     }
+    return;
+  }
+
+  // One-way live update stream to the frame. The stream only announces a new snapshot
+  // revision and the affected sections; the frame still loads /api/snapshot.
+  if (pathname === '/api/events') {
+    if (method !== 'GET') {
+      json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
+    if (push.clients.size >= 16) {
+      json(res, 429, { error: 'Too many live update streams.' });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    res.write(': connected\n\n');
+    res.write('event: ready\ndata: ' + JSON.stringify({
+      revision: cache.data ? cache.data.revision : 0,
+      updated: cache.data ? cache.data.updated : null,
+      push: push.state,
+    }) + '\n\n');
+    push.clients.add(res);
+    const cleanup = () => { push.clients.delete(res); };
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return;
   }
 
@@ -1685,8 +3685,86 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/music/play') {
+    if (method !== 'POST') {
+      json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      return;
+    }
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+      json(res, 415, { error: 'Send a JSON body.' });
+      return;
+    }
+    try {
+      const text = await readBody(req);
+      if (text) {
+        const body = JSON.parse(text);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Bad request');
+      }
+      json(res, 200, await playMusic());
+    } catch (error) {
+      const status = error.status === 409 ? 409
+        : error.status === 400 || error.status === 413 || error instanceof SyntaxError ? 400
+        : 502;
+      if (status >= 500) console.warn('[home] Music: ' + error.message);
+      const notConfigured = error.code === 'not-configured';
+      json(res, status, {
+        error: status === 400 ? 'Bad request.' : status === 413 ? 'Request too large.' :
+          status === 409 ? error.message : 'Home Assistant did not start the music.',
+        configured: !notConfigured,
+      });
+    }
+    return;
+  }
+
+  if (pathname === '/api/shopping') {
+    if (readOnly) {
+      try {
+        await refreshShoppingFromHA({ throttleMs: SHOPPING_READ_TTL_MS });
+        json(res, 200, shoppingView());
+      } catch (error) {
+        noteShoppingError(error);
+        json(res, 502, { error: 'Could not load the list from Home Assistant.' });
+      }
+      return;
+    }
+    if (method !== 'POST') {
+      json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, HEAD, POST' });
+      return;
+    }
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+      json(res, 415, { error: 'Send a JSON body.' });
+      return;
+    }
+    try {
+      const body = JSON.parse(await readBody(req, 60000));
+      json(res, 200, Object.assign({ ok: true }, await changeShopping(body)));
+    } catch (error) {
+      const status = error.status === 400 || error.status === 404 || error.status === 413
+        ? error.status
+        : (error instanceof SyntaxError ? 400 : 502);
+      if (status >= 500) noteShoppingError(error);
+      const message = status === 400 ? (error instanceof SyntaxError ? 'Bad request.' : error.message || 'Bad request.')
+        : status === 404 ? error.message || 'Item not found.'
+        : status === 413 ? 'Request too large.'
+        : 'Could not save the list in Home Assistant.';
+      json(res, status, { error: message });
+    }
+    return;
+  }
+
   if (pathname === '/api' || pathname.startsWith('/api/')) {
     json(res, 404, { error: 'Not found' });
+    return;
+  }
+
+  // The phone shopping page shares the list with the frame. It uses the same access key
+  // as the frame page. The static assets it loads are public shells; its data calls need the key.
+  if (pathname === '/shop' || pathname === '/shop.html') {
+    if (!readOnly) {
+      json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, HEAD' });
+      return;
+    }
+    await serveFile(req, res, '/shop.html');
     return;
   }
 
@@ -1701,6 +3779,8 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log('[home] Data service on http://' + HOST + ':' + PORT);
   console.log('[home] Home Assistant: configured');
+  if (push.enabled) console.log('[home] Home Assistant push: on');
+  else console.log('[home] Home Assistant push: off (snapshot polling only)');
   if (LAN) {
     console.log('[home] LAN mode: the frame URL needs the access key.');
     const publicHosts = PUBLIC_HOST ? [PUBLIC_HOST] : lanAddresses();
@@ -1720,10 +3800,6 @@ server.listen(PORT, HOST, () => {
   if (!Array.isArray(family.calendars) || !family.calendars.length) {
     console.log('[home] No calendars in .data/family.json; the Today screen will show no events.');
   }
-  if (NOTIFY_SERVICE) {
-    console.log('[home] Frame alerts: ' + NOTIFY_SERVICE + ' (jump ' + ALERT_JUMP_MB + ' MB / ' +
-      ALERT_JUMP_PCT + '%, silent ' + Math.round(ALERT_SILENT_MS / 60000) + ' min).');
-  } else {
-    console.warn('[home] Frame alerts are off: HOMEHQ_NOTIFY is not a notify service.');
-  }
+  startPushTimers();
+  if (push.enabled) startPush();
 });

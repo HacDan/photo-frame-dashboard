@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var D = window.DATA, $ = App.$;
-  var amb = { show: null }, shiftTimer = null;
+  var amb = { show: null, swipe: null }, shiftTimer = null;
 
   // Live screens keep the real calendar, not the demo "busy" and "empty" day filters.
   function screenEvents() { return D.live ? D.events : App.events(); }
@@ -74,7 +74,6 @@
       '<div class="amb-date">' + App.fmt.day(n) + ', ' + App.fmt.month(n) + ' ' + n.getDate() + '</div></div>' +
       '<div class="amb-right">' + wx +
       (next ? '<div class="amb-next" style="' + App.pstyle(App.evColor(next)) + '"><i></i><span class="amb-next-t">' + App.esc(next.title) + ' · ' + eventWhen(next, n) + '</span></div>' : '') +
-      '<div class="amb-who">' + D.people.map(function (p) { return App.avatar(p, 34, p.home ? '' : 'avatar--away'); }).join('') + '</div>' +
       sourceNote('amb-src') +
       '</div>';
   }
@@ -100,17 +99,26 @@
   }
 
   App.on('ready', function () {
-    $('#ambient').innerHTML = '<div class="amb-stage"></div><div class="amb-scrim"></div><div class="amb-info"></div>';
+    var el = $('#ambient');
+    el.innerHTML = '<div class="amb-stage"></div><div class="amb-scrim"></div><div class="amb-info"></div>';
     $('#night').innerHTML = '<div class="nt-inner"></div>';
-    amb.show = new App.Slideshow($('#ambient .amb-stage'), { layout: 'cover', captions: false, interval: 14000 });
-    $('#ambient').addEventListener('click', function () { App.setMode('day'); App.go('home'); });
+    amb.show = new App.Slideshow($('#ambient .amb-stage'), { layout: 'cover', captions: false, interval: 14000, nav: true });
+    // Swipe moves through shown photos. The click after a swipe is ignored; a real tap wakes.
+    amb.swipe = App.swipe(el, function (dir) {
+      if (dir > 0) amb.show.next(); else amb.show.prev();
+    });
+    el.addEventListener('click', function () {
+      if (amb.swipe.consumedClick()) return;
+      App.setMode('day');
+      App.go('home');
+    });
     $('#night').addEventListener('click', function () { App.setMode('nightdash'); });
   });
 
   App.on('mode', function (m) {
     clearInterval(shiftTimer);
     if (m === 'ambient') { amb.show.start(); paint(); shiftTimer = setInterval(pixelShift, 60000); }
-    else amb.show.stop();
+    else { amb.show.stop(); if (amb.swipe) amb.swipe.reset(); }
     if (m === 'night') { paint(); shiftTimer = setInterval(pixelShift, 60000); }
     // Opening the screensaver is a good moment to replace demo or stale data.
     if ((m === 'ambient' || m === 'night') && App.refreshLive && (!D.live || D.live.source !== 'live')) App.refreshLive();
