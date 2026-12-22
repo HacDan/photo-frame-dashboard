@@ -1,5 +1,7 @@
 // Shared shopping-list helpers for the frame and the phone page.
 // The server owns the list. Every screen reads and changes it through /api/shopping.
+import { AREAS, normalizeAreas } from '../server/shopping-areas.mjs';
+export { AREAS, normalizeAreas };
 
 export var MAX_QTY = 99;
 
@@ -53,6 +55,17 @@ export function categorize(name) {
   return hit ? hit[1] : 'Other';
 }
 
+// Group items in store order. Items keep their order inside each area.
+export function groupByArea(items, areas) {
+  var order = normalizeAreas(areas);
+  return order.map(function (area) {
+    return {
+      cat: area,
+      items: items.filter(function (g) { return (g.cat || categorize(g.name)) === area; })
+    };
+  }).filter(function (group) { return group.items.length; });
+}
+
 export function escapeHTML(value) {
   return String(value == null ? '' : value).replace(/[&<>"]/g, function (c) {
     return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
@@ -77,7 +90,8 @@ export function mergeShopping(current, incoming) {
   if (!incoming || !Array.isArray(incoming.items)) return null;
   var updated = incoming.updated || null;
   if (current && current.updated && (!updated || updated < current.updated)) return null;
-  return { items: incoming.items, updated: updated };
+  var areas = Array.isArray(incoming.areas) && incoming.areas.length ? incoming.areas : (current && current.areas);
+  return { items: incoming.items, updated: updated, areas: normalizeAreas(areas) };
 }
 
 function byAdded(a, b) { return (b.addedAt || 0) - (a.addedAt || 0); }

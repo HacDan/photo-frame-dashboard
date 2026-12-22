@@ -10,6 +10,7 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { markServiceHtml } from './html-marker.mjs';
+import { cleanAreas } from './shopping-areas.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DATA_DIR = join(ROOT, '.data');
@@ -211,7 +212,9 @@ if (LAN && !ACCESS_KEY) {
 
 let family = { people: [], calendars: [] };
 try {
-  family = JSON.parse(await readFile(join(DATA_DIR, 'family.json'), 'utf8'));
+  const parsed = JSON.parse(await readFile(join(DATA_DIR, 'family.json'), 'utf8'));
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) family = parsed;
+  else console.warn('[home] .data/family.json must be an object; using defaults.');
 } catch (error) {
   if (error.code !== 'ENOENT') console.warn('[home] Could not read .data/family.json');
 }
@@ -397,6 +400,13 @@ try {
 // Home Assistant item uid. Screens use /api/shopping. Home Assistant changes arrive
 // through the shopping_list_updated event and polling stays as backup.
 const SHOPPING_ENTITY = 'todo.shopping_list';
+// Store-area order for the frame and phone. A family can reorder the known areas in
+// family.json; missing areas follow in the default order, and Other is always last.
+const SHOPPING_AREA_CONFIG = cleanAreas(family.shopping_areas);
+if (SHOPPING_AREA_CONFIG.ignored.length) {
+  console.warn('[home] Shopping areas: ignored ' + SHOPPING_AREA_CONFIG.ignored.map((name) => JSON.stringify(name)).join(', '));
+}
+const SHOPPING_AREAS = SHOPPING_AREA_CONFIG.order;
 const SHOPPING_META_FILE = join(STATE_DIR, 'shopping-qty.json');
 const SHOPPING_MAX_ITEMS = 300;
 const SHOPPING_MAX_QTY = 99;
@@ -453,7 +463,7 @@ function shoppingItemView(item) {
 }
 
 function shoppingView() {
-  return { items: shopping.items.map(shoppingItemView), updated: shopping.updated };
+  return { items: shopping.items.map(shoppingItemView), updated: shopping.updated, areas: SHOPPING_AREAS };
 }
 
 // Quantities are dashboard-only, so they live in a small local sidecar file. Keep the

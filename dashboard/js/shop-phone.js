@@ -1,7 +1,7 @@
 // Phone shopping list. Uses the same /api/shopping list as the frame and listens to the
 // live stream so a change on one phone shows on the frame and the other phones.
 import {
-  catalogEntry, catalogMatches, categorize, createShoppingClient, escapeHTML as esc, MAX_QTY, mergeShopping,
+  AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, escapeHTML as esc, groupByArea, MAX_QTY, mergeShopping,
   shoppingError, sortActive, sortChecked, stepQty, USUALS
 } from './shopping-shared.js';
 
@@ -43,7 +43,7 @@ import {
   };
 
   var S = {
-    items: [], updated: null, doneOpen: false, query: '',
+    items: [], updated: null, areas: AREAS.slice(), doneOpen: false, query: '',
     busy: {}, qtyBusy: {}, flashId: '', flashScroll: true,
     loading: false, again: false,
     loaded: false, loadFailed: false, loadError: 0,
@@ -196,6 +196,12 @@ import {
       '<button type="button" class="sp-back" data-revive="' + esc(g.id) + '">Add back</button></li>';
   }
 
+  function areaHTML(group) {
+    return '<li class="sp-area" data-area="' + esc(group.cat) + '">' +
+      '<div class="sp-area-head"><h2 class="sp-label">' + esc(group.cat) + '</h2><span class="sp-num">' + group.items.length + '</span></div>' +
+      '<ul class="sp-area-list">' + group.items.map(rowHTML).join('') + '</ul></li>';
+  }
+
   function paint() {
     var active = sortActive(S.items);
     var checked = sortChecked(S.items);
@@ -203,7 +209,7 @@ import {
     S.flashId = '';
 
     el.count.textContent = S.loaded ? active.length : '–';
-    el.list.innerHTML = S.loaded ? active.map(rowHTML).join('') : '';
+    el.list.innerHTML = S.loaded ? groupByArea(active, S.areas).map(areaHTML).join('') : '';
     el.empty.hidden = !(S.loaded && active.length === 0);
     paintState();
 
@@ -255,15 +261,18 @@ import {
   }
 
   function apply(data) {
-    var next = mergeShopping({ items: S.items, updated: S.updated }, data);
+    var next = mergeShopping({ items: S.items, updated: S.updated, areas: S.areas }, data);
     if (!next) return false;
-    // The server changes the time on every real change. Same time means same list.
-    if (S.loaded && next.updated === S.updated) return false;
+    // The server changes the time on every real change. Same time and same area order
+    // means the same list.
+    var areasChanged = S.areas.join('|') !== next.areas.join('|');
+    if (S.loaded && next.updated === S.updated && !areasChanged) return false;
     S.loaded = true;
     S.loadFailed = false;
     S.loadError = 0;
     S.items = next.items;
     S.updated = next.updated;
+    S.areas = next.areas;
     paint();
     return true;
   }

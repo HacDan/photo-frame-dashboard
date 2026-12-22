@@ -125,6 +125,15 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--ink); outli
 .sp-sec-head .sp-num { font-size: 24px; }
 
 .sp-list { display: block; }
+.sp-area { margin-bottom: 20px; }
+.sp-area:last-child { margin-bottom: 0; }
+.sp-area-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  padding: 0 2px 6px; margin-bottom: 8px; border-bottom: 1px solid var(--line);
+}
+.sp-area-head .sp-label { margin: 0; color: var(--ink); }
+.sp-area-head .sp-num { font-size: 14px; color: var(--mute); }
+.sp-area-list { display: block; }
 .sp-row {
   display: flex; align-items: center; gap: 4px;
   min-height: 72px; padding: 8px 8px 8px 10px; margin-bottom: 8px;

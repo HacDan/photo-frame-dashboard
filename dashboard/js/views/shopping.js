@@ -1,5 +1,5 @@
 // Shopping: shared live list (frame) or demo list, with quick-add and usuals.
-import { catalogEntry, catalogMatches, categorize, createShoppingClient, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
+import { catalogEntry, catalogMatches, categorize, createShoppingClient, groupByArea, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
 
 (function () {
   'use strict';
@@ -32,8 +32,8 @@ import { catalogEntry, catalogMatches, categorize, createShoppingClient, mergeSh
   }
 
   function listHTML() {
-    var items = open(), order = D.catOrder[isLive() ? 'all' : V.store].concat(['Other']);
-    var groups = order.map(function (cat) { return { cat: cat, items: items.filter(function (g) { return catOf(g) === cat; }) }; }).filter(function (x) { return x.items.length; });
+    var items = open();
+    var groups = groupByArea(items, isLive() ? (D.shopping && D.shopping.areas) : D.catOrder[V.store]);
     var d = done();
     return (items.length ? groups.map(function (gr) {
       return '<div class="s-cat" data-cat="' + gr.cat + '"><div class="s-cat-h"><span class="label">' + gr.cat + '</span><span class="label" data-cat-count>' + gr.items.length + '</span></div>' + gr.items.map(row).join('') + '</div>';

@@ -83,6 +83,8 @@ The Today chores card shows the live list from `input_text.chores`, split on `|`
 
 The Shopping tab on a live page and the phone page use the built-in Home Assistant **Shopping list** as one shared list for the household. Home Assistant stores the item names and checked state in the `Shopping list` to-do list (`todo.shopping_list`). The dashboard keeps only quantities and item times in `HOMEHQ_STATE_DIR/shopping-qty.json` (the Proxmox deploy uses `/opt/home-dashboard/state`), keyed by the Home Assistant item id. Quantities stay on the dashboard and do not show in Home Assistant. The server reads `todo.shopping_list`.
 
+The frame and phone group items by store area. The default order is Produce, Bakery, Meat & Fish, Dairy & Eggs, Pantry, Frozen, Snacks, Household, then Other. Set `shopping_areas` in `.data/family.json` to set the order for your store. For example, `["Produce", "Dairy & Eggs", "Frozen", "Household"]` puts those areas first; areas you leave out follow in the default order. `Other` is always last. Use the area names from the list above; `Dairy` and `Meat` also work. Unknown area names are ignored, and the server logs a warning.
+
 In Home Assistant, add the built-in **Shopping list** integration: Settings → Devices & services → Add integration → Shopping list. If Home Assistant cannot read the list, `/api/shopping` returns an error and the screens keep the last list.
 
 Anyone with the dashboard key can add an item, change the quantity, check an item off, add a checked item back, clear checked items, or undo the clear. Adding a name that is already on the list increases its quantity. Adding the name of a checked item puts it back on the list with quantity 1. The list holds up to 300 items, and each quantity is 1 to 99.
