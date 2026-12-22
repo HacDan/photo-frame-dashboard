@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { createReadStream, existsSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { markServiceHtml } from './html-marker.mjs';
@@ -406,12 +406,15 @@ const SHOPPING_AREA_CONFIG = cleanAreas(family.shopping_areas);
 if (SHOPPING_AREA_CONFIG.ignored.length) {
   console.warn('[home] Shopping areas: ignored ' + SHOPPING_AREA_CONFIG.ignored.map((name) => JSON.stringify(name)).join(', '));
 }
-const SHOPPING_AREAS = SHOPPING_AREA_CONFIG.order;
+// The config file sets the default order. A saved household order in STATE_DIR wins over it.
+const SHOPPING_DEFAULT_AREAS = SHOPPING_AREA_CONFIG.order;
 const SHOPPING_META_FILE = join(STATE_DIR, 'shopping-qty.json');
+const SHOPPING_AREAS_FILE = join(STATE_DIR, 'shopping-areas.json');
 const SHOPPING_MAX_ITEMS = 300;
 const SHOPPING_MAX_QTY = 99;
 const SHOPPING_READ_TTL_MS = 2500;
 const shopping = { items: [], updated: null };
+let shoppingAreas = SHOPPING_DEFAULT_AREAS.slice();
 let shoppingMeta = {};
 let shoppingMetaWrite = Promise.resolve();
 let shoppingQueue = Promise.resolve();
@@ -463,7 +466,12 @@ function shoppingItemView(item) {
 }
 
 function shoppingView() {
-  return { items: shopping.items.map(shoppingItemView), updated: shopping.updated, areas: SHOPPING_AREAS };
+  return {
+    items: shopping.items.map(shoppingItemView),
+    updated: shopping.updated,
+    areas: shoppingAreas,
+    defaultAreas: SHOPPING_DEFAULT_AREAS,
+  };
 }
 
 // Quantities are dashboard-only, so they live in a small local sidecar file. Keep the
@@ -472,6 +480,22 @@ try {
   shoppingMeta = validShoppingMeta(JSON.parse(await readFile(SHOPPING_META_FILE, 'utf8')));
 } catch (error) {
   if (error.code !== 'ENOENT') console.warn('[home] Shopping quantities: ' + error.message);
+}
+
+// The household store order is a small sidecar too. Keep the saved order when the list
+// changes or the dashboard restarts; the family.json order stays the default.
+try {
+  const saved = JSON.parse(await readFile(SHOPPING_AREAS_FILE, 'utf8'));
+  const list = Array.isArray(saved) ? saved : (saved && Array.isArray(saved.areas) ? saved.areas : null);
+  if (!list) throw new Error('Expected an areas list.');
+  const cleaned = cleanAreas(list);
+  if (cleaned.ignored.length) {
+    console.warn('[home] Shopping store order: ignored ' + cleaned.ignored.map((name) => JSON.stringify(name)).join(', '));
+  }
+  if (!cleaned.matched) throw new Error('No known store areas.');
+  shoppingAreas = cleaned.order;
+} catch (error) {
+  if (error.code !== 'ENOENT') console.warn('[home] Shopping store order: ' + error.message);
 }
 
 function shoppingMetaKey(meta) {
@@ -500,6 +524,13 @@ async function saveShoppingMetaSafe() {
   } catch (error) {
     console.warn('[home] Shopping quantities: ' + error.message);
   }
+}
+
+async function writeShoppingAreas(areas) {
+  await mkdir(STATE_DIR, { recursive: true });
+  const tmp = SHOPPING_AREAS_FILE + '.tmp';
+  await writeFile(tmp, JSON.stringify({ version: 1, areas }, null, 2) + '\n');
+  await rename(tmp, SHOPPING_AREAS_FILE);
 }
 
 // Change an item quantity and save it. Put the old value back if the save fails.
@@ -658,7 +689,25 @@ async function syncShoppingLocked(options = {}) {
 async function applyShopping(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Bad shopping request');
   const action = String(body.action || '');
-  if (!['add', 'set', 'clearDone', 'restore'].includes(action)) throw badRequest('Unknown shopping action');
+  if (!['add', 'set', 'clearDone', 'restore', 'setAreas'].includes(action)) throw badRequest('Unknown shopping action');
+  if (action === 'setAreas') {
+    if (!Array.isArray(body.areas)) throw badRequest('Send the store areas as a list.');
+    const cleaned = cleanAreas(body.areas);
+    if (cleaned.ignored.length) throw badRequest('Unknown store area: ' + cleaned.ignored[0]);
+    if (!cleaned.matched) throw badRequest('Choose at least one store area.');
+    const sameAsDefault = cleaned.order.join('|') === SHOPPING_DEFAULT_AREAS.join('|');
+    try {
+      if (sameAsDefault) await rm(SHOPPING_AREAS_FILE, { force: true });
+      else await writeShoppingAreas(cleaned.order);
+    } catch (error) {
+      console.warn('[home] Shopping store order: ' + error.message);
+      const failed = new Error('Could not save the store order.');
+      failed.status = 500;
+      throw failed;
+    }
+    shoppingAreas = cleaned.order;
+    return finishShopping();
+  }
   if (action === 'add' && !cleanItemName(body.name)) throw badRequest('Type an item name.');
   if (action === 'restore' && !Array.isArray(body.items)) throw badRequest('Missing items to restore');
   const hasQty = body.qty != null;
@@ -3749,13 +3798,15 @@ const server = createServer(async (req, res) => {
       const body = JSON.parse(await readBody(req, 60000));
       json(res, 200, Object.assign({ ok: true }, await changeShopping(body)));
     } catch (error) {
-      const status = error.status === 400 || error.status === 404 || error.status === 413
+      const status = error.status === 400 || error.status === 404 || error.status === 413 || error.status === 500
         ? error.status
         : (error instanceof SyntaxError ? 400 : 502);
-      if (status >= 500) noteShoppingError(error);
+      if (status === 500) console.warn('[home] Shopping list: ' + error.message);
+      else if (status >= 500) noteShoppingError(error);
       const message = status === 400 ? (error instanceof SyntaxError ? 'Bad request.' : error.message || 'Bad request.')
         : status === 404 ? error.message || 'Item not found.'
         : status === 413 ? 'Request too large.'
+        : status === 500 ? (error.message || 'Could not save the list.')
         : 'Could not save the list in Home Assistant.';
       json(res, status, { error: message });
     }

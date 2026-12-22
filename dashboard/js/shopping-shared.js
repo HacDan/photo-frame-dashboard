@@ -91,7 +91,15 @@ export function mergeShopping(current, incoming) {
   var updated = incoming.updated || null;
   if (current && current.updated && (!updated || updated < current.updated)) return null;
   var areas = Array.isArray(incoming.areas) && incoming.areas.length ? incoming.areas : (current && current.areas);
-  return { items: incoming.items, updated: updated, areas: normalizeAreas(areas) };
+  var defaults = Array.isArray(incoming.defaultAreas) && incoming.defaultAreas.length
+    ? incoming.defaultAreas
+    : (current && current.defaultAreas);
+  return {
+    items: incoming.items,
+    updated: updated,
+    areas: normalizeAreas(areas),
+    defaultAreas: normalizeAreas(defaults || areas)
+  };
 }
 
 function byAdded(a, b) { return (b.addedAt || 0) - (a.addedAt || 0); }
@@ -155,6 +163,7 @@ export function createShoppingClient(headersFor, onData) {
     // Send the step, not the total, so two phones pressing + both count.
     changeQty: function (id, delta) { return mutate({ action: 'set', id: id, delta: delta }); },
     clearDone: function () { return mutate({ action: 'clearDone' }); },
-    restore: function (items) { return mutate({ action: 'restore', items: items }); }
+    restore: function (items) { return mutate({ action: 'restore', items: items }); },
+    setAreas: function (areas) { return mutate({ action: 'setAreas', areas: areas }); }
   };
 }

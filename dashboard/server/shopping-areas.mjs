@@ -8,6 +8,7 @@ const AREA_ALIASES = { dairy: 'Dairy & Eggs', meat: 'Meat & Fish' };
 export function cleanAreas(value) {
   const order = [];
   const ignored = [];
+  let matched = 0;
   if (value != null && !Array.isArray(value)) ignored.push(String(value));
   for (const raw of Array.isArray(value) ? value : []) {
     const key = String(raw == null ? '' : raw).trim().toLowerCase();
@@ -17,11 +18,12 @@ export function cleanAreas(value) {
       ignored.push(String(raw));
       continue;
     }
+    matched += 1;
     if (!order.includes(area)) order.push(area);
   }
   for (const area of DEFAULT_AREAS) if (!order.includes(area)) order.push(area);
   order.push('Other');
-  return { order, ignored };
+  return { order, ignored, matched };
 }
 
 export function normalizeAreas(value) {

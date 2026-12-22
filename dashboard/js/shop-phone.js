@@ -18,6 +18,12 @@ import {
   }
   var CHECK = checkIcon(20);
   var CHECK_SM = checkIcon(14);
+  function arrowIcon(up) {
+    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      (up ? '<path d="M12 19V5M6 11l6-6 6 6"/>' : '<path d="M12 5v14M6 13l6 6 6-6"/>') + '</svg>';
+  }
+  var UP = arrowIcon(true);
+  var DOWN = arrowIcon(false);
 
   var el = {
     live: document.getElementById('spLive'),
@@ -39,17 +45,28 @@ import {
     state: document.getElementById('spState'),
     suggest: document.getElementById('spSuggest'),
     usuals: document.getElementById('spUsuals'),
-    usualsGrid: document.getElementById('spUsualsGrid')
+    usualsGrid: document.getElementById('spUsualsGrid'),
+    orderOpen: document.getElementById('spOrderOpen'),
+    orderDlg: document.getElementById('spOrderDlg'),
+    orderList: document.getElementById('spOrderList'),
+    orderReset: document.getElementById('spOrderReset'),
+    orderError: document.getElementById('spOrderError'),
+    orderClose: document.getElementById('spOrderClose'),
+    orderCancel: document.getElementById('spOrderCancel'),
+    orderSave: document.getElementById('spOrderSave')
   };
 
   var S = {
-    items: [], updated: null, areas: AREAS.slice(), doneOpen: false, query: '',
+    items: [], updated: null, areas: AREAS.slice(), defaultAreas: AREAS.slice(), doneOpen: false, query: '',
     busy: {}, qtyBusy: {}, flashId: '', flashScroll: true,
     loading: false, again: false,
     loaded: false, loadFailed: false, loadError: 0,
     stream: null, adding: false
   };
   var toastTimer = null;
+  var orderDraft = [];
+  var orderDefault = [];
+  var orderBusy = false;
   var client = createShoppingClient(function (extra) {
     if (KEY) extra['X-HomeHQ-Key'] = KEY;
     return extra;
@@ -260,19 +277,107 @@ import {
     el.state.appendChild(retry);
   }
 
+  function movableAreas(list) {
+    return (Array.isArray(list) && list.length ? list : AREAS).filter(function (a) { return a !== 'Other'; });
+  }
+  function sameAreas(a, b) { return a.join('|') === b.join('|'); }
+  function currentOrderAreas() { return movableAreas(S.areas); }
+  function defaultOrderAreas() { return movableAreas(S.defaultAreas); }
+
+  function drawOrder() {
+    if (!el.orderList) return;
+    var current = currentOrderAreas();
+    el.orderList.innerHTML = orderDraft.map(function (area, i) {
+      return '<li class="sp-order-row" data-area="' + esc(area) + '">' +
+        '<span class="sp-order-num sp-num">' + (i + 1) + '</span>' +
+        '<b class="sp-order-name">' + esc(area) + '</b>' +
+        '<button type="button" class="sp-order-move" data-move="-1" aria-label="Move ' + esc(area) + ' up"' + (i === 0 || orderBusy ? ' disabled' : '') + '>' + UP + '</button>' +
+        '<button type="button" class="sp-order-move" data-move="1" aria-label="Move ' + esc(area) + ' down"' + (i === orderDraft.length - 1 || orderBusy ? ' disabled' : '') + '>' + DOWN + '</button>' +
+        '</li>';
+    }).join('') +
+      '<li class="sp-order-row sp-order-row--fixed"><span class="sp-order-num sp-num">' + (orderDraft.length + 1) + '</span><b class="sp-order-name">Other</b><span class="sp-order-fixed">Always last</span></li>';
+    el.orderReset.disabled = orderBusy || sameAreas(orderDraft, orderDefault);
+    el.orderSave.disabled = orderBusy || sameAreas(orderDraft, current);
+    el.orderSave.textContent = orderBusy ? 'Saving…' : 'Save order';
+    el.orderClose.disabled = orderBusy;
+    el.orderCancel.disabled = orderBusy;
+  }
+
+  function setOrderError(message) {
+    if (!el.orderError) return;
+    el.orderError.textContent = message || '';
+    el.orderError.hidden = !message;
+  }
+
+  function openOrder() {
+    if (!el.orderDlg || !S.loaded) return;
+    orderDraft = currentOrderAreas().slice();
+    orderDefault = defaultOrderAreas().slice();
+    orderBusy = false;
+    setOrderError('');
+    drawOrder();
+    if (el.orderDlg.showModal) el.orderDlg.showModal();
+    else el.orderDlg.setAttribute('open', '');
+  }
+
+  function closeOrder() {
+    if (!el.orderDlg) return;
+    if (el.orderDlg.open && el.orderDlg.close) el.orderDlg.close();
+    else el.orderDlg.removeAttribute('open');
+  }
+
+  function moveOrder(area, dir) {
+    if (orderBusy) return;
+    var i = orderDraft.indexOf(area);
+    var j = i + dir;
+    if (i < 0 || j < 0 || j >= orderDraft.length) return;
+    orderDraft[i] = orderDraft[j];
+    orderDraft[j] = area;
+    setOrderError('');
+    drawOrder();
+    var rows = el.orderList.querySelectorAll('.sp-order-row');
+    var row = null;
+    for (var k = 0; k < rows.length; k++) if (rows[k].dataset.area === area) { row = rows[k]; break; }
+    if (!row) return;
+    var same = row.querySelector('[data-move="' + dir + '"]:not(:disabled)');
+    var any = row.querySelector('[data-move]:not(:disabled)');
+    if (same) same.focus();
+    else if (any) any.focus();
+  }
+
+  function saveOrder() {
+    if (orderBusy || sameAreas(orderDraft, currentOrderAreas())) return;
+    orderBusy = true;
+    setOrderError('');
+    drawOrder();
+    client.setAreas(orderDraft.slice()).then(function () {
+      orderBusy = false;
+      closeOrder();
+      paint();
+      showToast('Store order saved', null, null, 2600);
+    }).catch(function (error) {
+      orderBusy = false;
+      drawOrder();
+      setOrderError(shoppingError(error, 'shopping'));
+    });
+  }
+
   function apply(data) {
-    var next = mergeShopping({ items: S.items, updated: S.updated, areas: S.areas }, data);
+    var next = mergeShopping({ items: S.items, updated: S.updated, areas: S.areas, defaultAreas: S.defaultAreas }, data);
     if (!next) return false;
     // The server changes the time on every real change. Same time and same area order
     // means the same list.
     var areasChanged = S.areas.join('|') !== next.areas.join('|');
-    if (S.loaded && next.updated === S.updated && !areasChanged) return false;
+    var defaultsChanged = S.defaultAreas.join('|') !== next.defaultAreas.join('|');
+    if (S.loaded && next.updated === S.updated && !areasChanged && !defaultsChanged) return false;
     S.loaded = true;
     S.loadFailed = false;
     S.loadError = 0;
     S.items = next.items;
     S.updated = next.updated;
     S.areas = next.areas;
+    S.defaultAreas = next.defaultAreas;
+    if (el.orderOpen) el.orderOpen.disabled = false;
     paint();
     return true;
   }
@@ -471,6 +576,37 @@ import {
     paint();
   });
   el.clear.addEventListener('click', clearDone);
+
+  if (el.orderOpen) el.orderOpen.addEventListener('click', openOrder);
+  if (el.orderDlg) {
+    el.orderDlg.addEventListener('click', function (event) {
+      var move = event.target.closest ? event.target.closest('[data-move]') : null;
+      if (move) {
+        var row = move.closest('.sp-order-row');
+        if (row) moveOrder(row.dataset.area, Number(move.getAttribute('data-move')));
+        return;
+      }
+      if (event.target === el.orderDlg) {
+        var r = el.orderDlg.getBoundingClientRect();
+        if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+          if (!orderBusy) closeOrder();
+        }
+      }
+    });
+    el.orderDlg.addEventListener('cancel', function (event) {
+      if (orderBusy) event.preventDefault();
+    });
+    el.orderClose.addEventListener('click', function () { if (!orderBusy) closeOrder(); });
+    el.orderCancel.addEventListener('click', function () { if (!orderBusy) closeOrder(); });
+    el.orderReset.addEventListener('click', function () {
+      if (orderBusy) return;
+      orderDraft = orderDefault.slice();
+      setOrderError('');
+      drawOrder();
+      if (!el.orderSave.disabled) el.orderSave.focus();
+    });
+    el.orderSave.addEventListener('click', saveOrder);
+  }
 
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden) { load(); connectStream(); }

@@ -41,7 +41,10 @@
     <section class="sp-list-wrap">
       <div class="sp-sec-head">
         <span class="sp-label">To get</span>
-        <b class="sp-num" id="spCount">0</b>
+        <div class="sp-sec-tools">
+          <button class="sp-order-open" id="spOrderOpen" type="button" disabled>Store order</button>
+          <b class="sp-num" id="spCount">0</b>
+        </div>
       </div>
       <ul class="sp-list" id="spList"></ul>
       <div class="sp-empty" id="spEmpty" hidden>All stocked up.<br><i>Nothing left to buy.</i></div>
@@ -59,6 +62,24 @@
       </div>
     </section>
   </main>
+
+  <dialog class="sp-order-dialog" id="spOrderDlg" aria-labelledby="spOrderTitle">
+    <div class="sp-order-head">
+      <div>
+        <div class="sp-label">Family setting</div>
+        <h2 id="spOrderTitle">Store order</h2>
+      </div>
+      <button type="button" class="sp-order-x" id="spOrderClose" aria-label="Close">×</button>
+    </div>
+    <p class="sp-order-hint">Put areas in the order you walk your store. Use the arrows to move an area. Other is always last.</p>
+    <ul class="sp-order-list" id="spOrderList"></ul>
+    <p class="sp-order-error" id="spOrderError" role="alert" hidden></p>
+    <button type="button" class="sp-order-reset" id="spOrderReset">Reset to default</button>
+    <div class="sp-order-actions">
+      <button type="button" class="sp-order-cancel" id="spOrderCancel">Cancel</button>
+      <button type="button" class="sp-order-save" id="spOrderSave">Save order</button>
+    </div>
+  </dialog>
 
   <div class="sp-toast" id="spToast" role="status" aria-live="polite"></div>
   <script type="module" src="/js/shop-phone.js"></script>

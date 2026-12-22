@@ -1,5 +1,5 @@
 // Shopping: shared live list (frame) or demo list, with quick-add and usuals.
-import { catalogEntry, catalogMatches, categorize, createShoppingClient, groupByArea, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
+import { AREAS, catalogEntry, catalogMatches, categorize, createShoppingClient, groupByArea, mergeShopping, shoppingError, stepQty, USUALS } from '../shopping-shared.js';
 
 (function () {
   'use strict';
@@ -115,6 +115,8 @@ import { catalogEntry, catalogMatches, categorize, createShoppingClient, groupBy
   function paintHead() {
     var all = allItems().filter(function (g) { return !g.done; });
     V.el.querySelector('.s-count').innerHTML = '<span class="num">' + open().length + '</span> to get';
+    var orderBtn = V.el.querySelector('[data-order-open]');
+    if (orderBtn) orderBtn.hidden = !isLive();
     var storesEl = V.el.querySelector('.s-stores');
     if (isLive()) {
       storesEl.hidden = true;
@@ -129,7 +131,7 @@ import { catalogEntry, catalogMatches, categorize, createShoppingClient, groupBy
   }
   function render() {
     V.el.innerHTML = '<div class="shop">' +
-      '<header class="s-head"><div><div class="label">Shared list' + (isLive() ? ' <span class="live-demo">Live</span>' : '') + '</div><h1 class="serif">Groceries</h1></div><div class="s-count"></div><div class="seg s-stores"></div></header>' +
+      '<header class="s-head"><div><div class="label">Shared list' + (isLive() ? ' <span class="live-demo">Live</span>' : '') + '</div><h1 class="serif">Groceries</h1></div><div class="s-count"></div><button type="button" class="s-order-btn" data-order-open' + (isLive() ? '' : ' hidden') + '>' + App.icon('sliders', 20) + '<span>Store order</span></button><div class="seg s-stores"></div></header>' +
       '<div class="s-list"></div>' +
       '<aside class="s-side">' +
       '  <div class="s-add">' +
@@ -263,6 +265,105 @@ import { catalogEntry, catalogMatches, categorize, createShoppingClient, groupBy
     }).catch(liveError);
   }
 
+  function movableAreas(list) {
+    return (Array.isArray(list) && list.length ? list : AREAS).filter(function (a) { return a !== 'Other'; });
+  }
+  function sameAreas(a, b) { return a.join('|') === b.join('|'); }
+
+  function liveOrderSheet() {
+    if (!isLive()) return;
+    var current = movableAreas(D.shopping && D.shopping.areas);
+    var defaults = movableAreas(D.shopping && D.shopping.defaultAreas);
+    var order = current.slice();
+    var busy = false;
+    App.sheet(
+      '<div class="sheet-pad s-order-sheet">' +
+        '<div class="label">Family setting</div>' +
+        '<h2 class="serif sheet-h">Store order</h2>' +
+        '<p class="sheet-p s-order-p">Put areas in the order you walk your store. Use the arrows to move an area. Other is always last.</p>' +
+        '<ul class="s-order-list" data-order-list></ul>' +
+        '<button type="button" class="s-order-reset" data-order-reset>Reset to default</button>' +
+        '<div class="sheet-actions s-order-actions">' +
+          '<button type="button" class="btn btn--ghost" data-close>Cancel</button>' +
+          '<button type="button" class="btn btn--solid" data-order-save>Save order</button>' +
+        '</div>' +
+      '</div>',
+      {
+        cls: 's-order-modal',
+        onMount: function (sheet, close) {
+          function focusMove(area, dir) {
+            var rows = sheet.querySelectorAll('.s-order-row[data-area]');
+            var row = null;
+            for (var i = 0; i < rows.length; i++) if (rows[i].dataset.area === area) { row = rows[i]; break; }
+            if (!row) return;
+            var same = row.querySelector('[data-move="' + dir + '"]:not(:disabled)');
+            var any = row.querySelector('[data-move]:not(:disabled)');
+            if (same) same.focus();
+            else if (any) any.focus();
+          }
+          function draw() {
+            sheet.querySelector('[data-order-list]').innerHTML = order.map(function (area, i) {
+              return '<li class="s-order-row" data-area="' + App.esc(area) + '">' +
+                '<span class="s-order-num num">' + (i + 1) + '</span>' +
+                '<b>' + App.esc(area) + '</b>' +
+                '<span class="s-order-btns">' +
+                  '<button type="button" class="icon-btn s-order-move" data-move="-1" aria-label="Move ' + App.esc(area) + ' up"' + (i === 0 || busy ? ' disabled' : '') + '>' + App.icon('up', 24) + '</button>' +
+                  '<button type="button" class="icon-btn s-order-move" data-move="1" aria-label="Move ' + App.esc(area) + ' down"' + (i === order.length - 1 || busy ? ' disabled' : '') + '>' + App.icon('down', 24) + '</button>' +
+                '</span></li>';
+            }).join('') +
+              '<li class="s-order-row s-order-row--fixed"><span class="s-order-num num">' + (order.length + 1) + '</span><b>Other</b><span class="s-order-fixed">Always last</span></li>';
+            sheet.querySelector('[data-order-reset]').disabled = busy || sameAreas(order, defaults);
+            var save = sheet.querySelector('[data-order-save]');
+            save.disabled = busy || sameAreas(order, current);
+            save.textContent = busy ? 'Saving…' : 'Save order';
+            App.$$('[data-close]', sheet).forEach(function (b) { b.disabled = busy; });
+          }
+          function save() {
+            if (busy || sameAreas(order, current)) return;
+            busy = true;
+            draw();
+            liveClient.setAreas(order.slice()).then(function () {
+              close();
+              liveChanged();
+              App.toast('Store order saved', { icon: 'check', ms: 2600 });
+            }).catch(function (error) {
+              busy = false;
+              draw();
+              liveError(error);
+            });
+          }
+          draw();
+          sheet.addEventListener('click', function (ev) {
+            var move = ev.target.closest('[data-move]');
+            if (move) {
+              if (busy) return;
+              var row = move.closest('.s-order-row');
+              var area = row ? row.dataset.area : '';
+              var dir = Number(move.dataset.move);
+              var i = order.indexOf(area);
+              var j = i + dir;
+              if (i < 0 || j < 0 || j >= order.length) return;
+              order[i] = order[j];
+              order[j] = area;
+              draw();
+              focusMove(area, dir);
+              return;
+            }
+            if (ev.target.closest('[data-order-reset]')) {
+              if (busy) return;
+              order = defaults.slice();
+              draw();
+              var saveBtn = sheet.querySelector('[data-order-save]');
+              if (saveBtn && !saveBtn.disabled) saveBtn.focus();
+              return;
+            }
+            if (ev.target.closest('[data-order-save]')) save();
+          });
+        }
+      }
+    );
+  }
+
   // ---- demo list
   function add(name) {
     if (isLive()) return liveAdd(name);
@@ -322,6 +423,7 @@ import { catalogEntry, catalogMatches, categorize, createShoppingClient, groupBy
 
   function onClick(e) {
     var t;
+    if ((t = e.target.closest('[data-order-open]'))) return liveOrderSheet();
     if ((t = e.target.closest('[data-check]'))) {
       var g = byId(t.dataset.check);
       if (!g) return;
