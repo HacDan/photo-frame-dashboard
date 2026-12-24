@@ -27,11 +27,11 @@
     return App.img(c.seed, width, Math.round(width * 10 / 16));
   }
 
-  // Seven cameras with one featured camera fill one screen as a mosaic:
-  // featured on the left (8 columns, 2 rows), two side tiles on the right, four small tiles across the bottom.
+  // Seven or eight cameras with one featured camera fill one screen as a mosaic:
+  // featured on the left (2 rows), two side tiles on the right, and the rest across the bottom.
   function arrange(items) {
     var featured = null;
-    if (items.length === 7) {
+    if (items.length === 7 || items.length === 8) {
       for (var i = 0; i < items.length; i++) {
         if (items[i].featured) { featured = items[i]; break; }
       }
@@ -42,7 +42,7 @@
     ordered.forEach(function (c, index) {
       slots[c.id] = index === 0 ? 'featured' : index < 3 ? 'side' : 'small';
     });
-    return { items: ordered, slots: slots };
+    return { items: ordered, slots: slots, eight: items.length === 8 };
   }
 
   function card(c) {
@@ -107,7 +107,7 @@
     var ordered = view ? view.items : items;
     body.classList.toggle('is-many', !view && items.length > 6);
     body.classList.toggle('is-bento', !!view);
-    body.innerHTML = '<div class="cameras-grid' + (view ? ' is-bento' : '') + '">' + ordered.map(card).join('') + '</div>';
+    body.innerHTML = '<div class="cameras-grid' + (view ? ' is-bento' + (view.eight ? ' is-eight' : '') : '') + '">' + ordered.map(card).join('') + '</div>';
     V.age = 0;
     paintAges();
     bindImageErrors();

@@ -15,7 +15,7 @@
 .cameras-body.is-bento { align-items: stretch; overflow: hidden; }
 .cameras-grid { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 
-/* Seven cameras with a featured one: one screen, no scrolling. */
+/* Seven or eight cameras with a featured one: one screen, no scrolling. */
 .cameras-grid.is-bento {
   height: 100%;
   grid-template-columns: repeat(12, minmax(0, 1fr));
@@ -26,6 +26,10 @@
 .cameras-grid.is-bento .cam-tile.is-featured { grid-column: span 8; grid-row: span 2; }
 .cameras-grid.is-bento .cam-tile.is-side { grid-column: span 4; }
 .cameras-grid.is-bento .cam-tile.is-small { grid-column: span 3; }
+/* Eight cameras: five small tiles share the bottom row. */
+.cameras-grid.is-bento.is-eight { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+.cameras-grid.is-bento.is-eight .cam-tile.is-featured { grid-column: span 6; }
+.cameras-grid.is-bento.is-eight .cam-tile.is-small { grid-column: span 2; }
 .cameras-grid.is-bento .cam-tile.is-featured .cam-tile-name {
   left: 20px; right: 20px; bottom: 18px; font-size: 34px;
 }
