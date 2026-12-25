@@ -9,6 +9,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { markServiceHtml } from './html-marker.mjs';
 import { createShopping } from './shopping.mjs';
 import { createChores } from './chores.mjs';
@@ -115,6 +116,45 @@ const TYPES = {
   '.webmanifest': 'application/manifest+json',
   '.txt': 'text/plain; charset=utf-8',
 };
+
+// Text bodies above this size go out gzip-compressed when the browser asks for it.
+// Images and fonts are already compressed, so they are always sent as they are.
+const COMPRESS_MIN = 1024;
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.webmanifest', '.txt']);
+const COMPRESSED_MAX = 32;
+const compressedFiles = new Map();
+
+// True when Accept-Encoding names gzip (or x-gzip) and does not set q=0.
+function acceptsGzip(req) {
+  const header = req && req.headers ? req.headers['accept-encoding'] : '';
+  if (!header) return false;
+  for (const part of String(header).split(',')) {
+    const bits = part.trim().toLowerCase().split(';');
+    const name = bits[0].trim();
+    if (name !== 'gzip' && name !== 'x-gzip') continue;
+    let q = 1;
+    for (let i = 1; i < bits.length; i++) {
+      const match = /^\s*q\s*=\s*([0-9.]+)\s*$/.exec(bits[i]);
+      if (match) q = Number(match[1]);
+    }
+    return Number.isFinite(q) && q > 0;
+  }
+  return false;
+}
+
+// Built files do not change while the server runs; a small bounded cache keeps the
+// gzip work off every page load. A new release has a new path and mtime, so it misses.
+function gzippedFile(full, info, body) {
+  const key = full + '|' + info.size + '|' + info.mtimeMs;
+  const cached = compressedFiles.get(key);
+  if (cached) return cached;
+  const out = gzipSync(body);
+  compressedFiles.set(key, out);
+  if (compressedFiles.size > COMPRESSED_MAX) {
+    compressedFiles.delete(compressedFiles.keys().next().value);
+  }
+  return out;
+}
 
 async function loadEnv() {
   try {
@@ -521,15 +561,21 @@ async function runChangeRequest(req, res, change, options) {
 
 function json(res, status, body, headers = {}) {
   const text = JSON.stringify(body);
+  const raw = Buffer.from(text);
+  const compress = raw.length >= COMPRESS_MIN;
+  const useGzip = compress && acceptsGzip(res.req);
+  const out = useGzip ? gzipSync(raw) : raw;
   res.writeHead(status, {
     ...headers,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Content-Length': Buffer.byteLength(text),
+    ...(compress ? { Vary: 'Accept-Encoding' } : {}),
+    ...(useGzip ? { 'Content-Encoding': 'gzip' } : {}),
+    'Content-Length': out.length,
   });
-  res.end(text);
+  res.end(out);
 }
 
 function isLocalRequest(req) {
@@ -2861,9 +2907,33 @@ async function serveFile(req, res, pathname) {
         return;
       }
       const body = Buffer.from(html);
-      res.writeHead(200, { ...headers, 'Content-Length': body.length });
+      const compress = body.length >= COMPRESS_MIN;
+      const useGzip = compress && acceptsGzip(req);
+      const out = useGzip ? gzippedFile(full, info, body) : body;
+      res.writeHead(200, {
+        ...headers,
+        ...(compress ? { Vary: 'Accept-Encoding' } : {}),
+        ...(useGzip ? { 'Content-Encoding': 'gzip' } : {}),
+        'Content-Length': out.length,
+      });
       if (req.method === 'HEAD') res.end();
-      else res.end(body);
+      else res.end(out);
+      return;
+    }
+    // Text files are small and compress well, so read and compress them in memory once.
+    // Images and fonts are already compressed and keep streaming from disk.
+    if (COMPRESSIBLE.has(ext) && info.size >= COMPRESS_MIN) {
+      const body = await readFile(full);
+      const useGzip = acceptsGzip(req);
+      const out = useGzip ? gzippedFile(full, info, body) : body;
+      res.writeHead(200, {
+        ...headers,
+        Vary: 'Accept-Encoding',
+        ...(useGzip ? { 'Content-Encoding': 'gzip' } : {}),
+        'Content-Length': out.length,
+      });
+      if (req.method === 'HEAD') res.end();
+      else res.end(out);
       return;
     }
     res.writeHead(200, headers);
