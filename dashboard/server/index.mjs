@@ -1847,33 +1847,63 @@ async function ask(url) {
   return res.text();
 }
 
-async function nasaPhoto() {
-  try {
-    const data = JSON.parse(await ask('https://api.nasa.gov/planetary/apod?api_key=' +
-      encodeURIComponent(NASA_API_KEY) + '&thumbs=true'));
-    const image = data.media_type === 'image' ? data.url : data.thumbnail_url;
-    if (!image) throw new Error('APOD has no picture today (' + data.media_type + ')');
-    return {
-      title: data.title || 'NASA photo of the day',
-      date: data.date || todayIso(),
-      image: String(image).replace(/^http:/, 'https:'),
-    };
-  } catch (error) {
-    console.warn('[home] NASA APOD API: ' + error.message + '; reading the APOD page instead');
-  }
-  // Fallback: the APOD page holds today's picture above its one big heading.
-  const html = await ask('https://science.nasa.gov/apod/');
-  const paths = [...html.matchAll(/https:\/\/assets\.science\.nasa\.gov[^"'\s?]*\/apod\/apod\/\d{4}\/[a-z]+\/[^"'\s?]+/g)];
-  const heading = html.match(/<h2[^>]*class="[^"]*display-48[^"]*"[^>]*>([\s\S]{3,300}?)<\/h2>/);
-  const limit = heading ? heading.index : html.length;
-  const above = paths.filter((match) => match.index < limit);
-  const picture = above[above.length - 1] || paths[paths.length - 1];
-  if (!picture) throw new Error('The APOD page has no picture');
+const APOD_MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
+  'august', 'september', 'october', 'november', 'december'];
+
+function apodDateFromSlug(text) {
+  const m = String(text || '').match(/apod-(\d{4})-([a-z]+)-(\d{1,2})(?=[-/]|$)/i);
+  if (!m) return '';
+  const month = APOD_MONTHS.indexOf(m[2].toLowerCase()) + 1;
+  const day = Number(m[3]);
+  if (!month || day < 1 || day > 31) return '';
+  return m[1] + '-' + pad2(month) + '-' + pad2(day);
+}
+
+// The APOD page shows the picture (or a video embed) in the hero block above its heading.
+// Read only that block: the page head and header carry the site's own eagle.jpg, and the
+// front page keeps the previous day's APOD until about 05:05 UTC.
+function apodPagePhoto(html) {
+  const heroAt = html.search(/<div[^>]*class="[^"]*\bmedia-detail-hero\b[^"]*"/);
+  if (heroAt < 0) throw new Error('The APOD page has no hero block');
+  const hero = html.slice(heroAt, heroAt + 80000);
+  const heading = hero.match(/<h[12][^>]*class="[^"]*\bdisplay-48\b[^"]*"[^>]*>([\s\S]{3,300}?)<\/h[12]>/);
+  if (!heading) throw new Error('The APOD page has no heading');
+  const mediaAt = hero.search(/<div[^>]*class="[^"]*\bmedia-detail-hero__media\b[^"]*"/);
+  const media = mediaAt >= 0 && mediaAt < heading.index ? hero.slice(mediaAt, heading.index) : '';
+  const img = media.match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i);
+  const src = img ? img[1].replace(/&amp;/g, '&').replace(/^http:/, 'https:') : '';
+  if (!src) throw new Error('The APOD page has no picture today (video or missing hero image)');
+  const date = apodDateFromSlug(media);
+  if (!date) throw new Error('The APOD page has no date');
+  const image = /^https:\/\/assets\.science\.nasa\.gov\/dynamicimage\//.test(src)
+    ? src.split('?')[0] + '?w=1200&h=1200&fit=clip'
+    : src;
   return {
-    title: stripHtml(heading && heading[1]) || 'NASA photo of the day',
-    date: todayIso(),
-    image: picture[0] + '?w=1200&h=1200&fit=clip',
+    title: stripHtml(heading[1]) || 'NASA photo of the day',
+    date,
+    image,
   };
+}
+
+async function nasaPhoto() {
+  // The shared DEMO_KEY is nearly always rate limited by api.nasa.gov. Read the APOD page
+  // directly with it instead of paying for a failed request and a timeout first.
+  if (NASA_API_KEY !== 'DEMO_KEY') {
+    try {
+      const data = JSON.parse(await ask('https://api.nasa.gov/planetary/apod?api_key=' +
+        encodeURIComponent(NASA_API_KEY) + '&thumbs=true'));
+      const image = data.media_type === 'image' ? data.url : data.thumbnail_url;
+      if (!image) throw new Error('APOD has no picture today (' + data.media_type + ')');
+      return {
+        title: data.title || 'NASA photo of the day',
+        date: data.date || todayIso(),
+        image: String(image).replace(/^http:/, 'https:'),
+      };
+    } catch (error) {
+      console.warn('[home] NASA APOD API: ' + error.message + '; reading the APOD page instead');
+    }
+  }
+  return apodPagePhoto(await ask('https://science.nasa.gov/apod/'));
 }
 
 async function wikiPhoto() {
