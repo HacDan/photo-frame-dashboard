@@ -456,8 +456,11 @@ export async function createShopping({ stateDir, areas, ha, badRequest, onChange
     return queue.refresh(syncShoppingLocked, () => syncAt, options);
   }
 
-  function refreshRead() {
-    return refreshShoppingFromHA({ throttleMs: READ_TTL_MS });
+  function refreshRead(options = {}) {
+    const throttleMs = Number(options && options.throttleMs);
+    return refreshShoppingFromHA({
+      throttleMs: Number.isFinite(throttleMs) && throttleMs > 0 ? throttleMs : READ_TTL_MS,
+    });
   }
 
   const queueRefresh = createDebounced(() => {

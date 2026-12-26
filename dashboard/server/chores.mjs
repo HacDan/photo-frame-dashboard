@@ -465,8 +465,11 @@ export async function createChores({ stateDir, getEntity, getTimeZone, getPerson
     return queue.refresh(syncChoresLocked, () => syncAt, options);
   }
 
-  function refreshRead() {
-    return refreshChoresFromHA({ throttleMs: READ_TTL_MS });
+  function refreshRead(options = {}) {
+    const throttleMs = Number(options && options.throttleMs);
+    return refreshChoresFromHA({
+      throttleMs: Number.isFinite(throttleMs) && throttleMs > 0 ? throttleMs : READ_TTL_MS,
+    });
   }
 
   const queueRefresh = createDebounced(() => {
