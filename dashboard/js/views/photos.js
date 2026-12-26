@@ -1,7 +1,7 @@
 // Photos: full-bleed editorial slideshow with layout modes.
 (function () {
   'use strict';
-  var V = { el: null, show: null, layout: 'auto', loud: false };
+  var D = window.DATA, V = { el: null, show: null, layout: 'auto', loud: false, swipe: null };
   var LAYOUTS = [['auto', 'Auto'], ['cover', 'Cover'], ['pair', 'Pair'], ['collage', 'Collage'], ['polaroid', 'Polaroid']];
 
   function heart() {
@@ -11,8 +11,20 @@
     b.querySelector('span').textContent = on ? 'Favourite' : 'Favourite';
   }
 
+  // Open one photo from the Today tile. It uses the single-photo cover layout,
+  // so keep the layout picker in step instead of leaving Pair or Collage selected.
+  function openPhoto(opts) {
+    if (!(opts && opts.photo) || !V.show) return false;
+    V.layout = 'cover';
+    V.show.o.layout = 'cover';
+    App.$$('[data-layout]', V.el).forEach(function (b) {
+      b.classList.toggle('is-on', b.dataset.layout === 'cover');
+    });
+    return V.show.showPhoto(opts.photo);
+  }
+
   App.register('photos', {
-    show: function (el) {
+    show: function (el, opts) {
       if (!V.el) {
         V.el = el;
         el.innerHTML = '<div class="photos">' +
@@ -20,7 +32,7 @@
           '<button class="ph-zone ph-zone--l" data-prev aria-label="Previous"></button>' +
           '<button class="ph-zone ph-zone--c" data-loud aria-label="Show details"></button>' +
           '<button class="ph-zone ph-zone--r" data-next aria-label="Next"></button>' +
-          '<div class="ph-top"><div class="seg seg--glass">' + LAYOUTS.map(function (l) {
+          '<div class="ph-top">' + (D.live && !D.photosLive && D.photos.length ? '<span class="live-demo">Demo</span>' : '') + '<div class="seg seg--glass">' + LAYOUTS.map(function (l) {
             return '<button data-layout="' + l[0] + '" class="' + (l[0] === V.layout ? 'is-on' : '') + '">' + l[1] + '</button>';
           }).join('') + '</div></div>' +
           '<div class="ph-bottom">' +
@@ -28,8 +40,14 @@
           '  <button class="ph-btn ph-btn--fav" data-fav>' + App.icon('heart', 30) + '<span>Favourite</span></button>' +
           '  <button class="ph-btn" data-next>' + App.icon('right', 30) + '</button>' +
           '</div></div>';
-        V.show = new App.Slideshow(el.querySelector('.ph-stage'), { layout: V.layout, interval: 15000, onChange: function () { setTimeout(heart); } });
+        V.show = new App.Slideshow(el.querySelector('.ph-stage'), { layout: V.layout, interval: 15000, nav: true, onChange: function () { setTimeout(heart); } });
+        // A horizontal drag anywhere on this page moves through the photos already shown.
+        // Taps still work, and the click that follows a swipe is ignored.
+        V.swipe = App.swipe(el, function (dir) {
+          if (dir > 0) V.show.next(); else V.show.prev();
+        });
         el.addEventListener('click', function (e) {
+          if (V.swipe.consumedClick()) return;
           var t = e.target.closest('button');
           if (!t) return;
           if (t.hasAttribute('data-next')) V.show.next();
@@ -49,9 +67,11 @@
           }
         });
       }
-      V.show.start();
+      if (!openPhoto(opts)) V.show.start();
     },
-    resume: function () { V.show.start(); },
-    hide: function () { if (V.show) V.show.stop(); }
+    resume: function (el, opts) {
+      if (!openPhoto(opts)) V.show.start();
+    },
+    hide: function () { if (V.show) V.show.stop(); if (V.swipe) V.swipe.reset(); }
   });
 })();

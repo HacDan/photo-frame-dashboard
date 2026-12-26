@@ -2,14 +2,40 @@
 (function () {
   'use strict';
   var D = window.DATA, $ = App.$;
+  // The prototype controls belong to the static demo. A live page must never show them.
+  var SERVICE = document.documentElement.getAttribute('data-homehq-service') === '1';
+  function demoEnabled() { return !SERVICE && !D.live; }
 
-  function img(seed, w, h) { return 'https://picsum.photos/seed/' + seed + '/' + w + '/' + h; }
+  // Demo data uses a public image service. A live page must never call it: all live
+  // pictures come through the data service, and the frame may have no internet access.
+  function img(seed, w, h) {
+    if (D.live) return '/img/placeholder.svg';
+    return 'https://picsum.photos/seed/' + seed + '/' + w + '/' + h;
+  }
   App.img = img;
 
   // ------------------------------------------------------------ full-screen takeovers
+  var liveDoorbell = null;
+  var liveDoorbellKey = '';
+  var DOORBELL_SEC = 30;
+  var DOORBELL_REFRESH_MS = 3000;
+  App.doorbellWindow = DOORBELL_SEC * 1000;
+
+  function stopLiveDoorbell() {
+    if (!liveDoorbell) return;
+    clearTimeout(liveDoorbell.timer);
+    clearInterval(liveDoorbell.tick);
+    clearInterval(liveDoorbell.refresh);
+    liveDoorbell = null;
+    App.resetIdle();
+  }
+
   function takeover(html, cls) {
+    stopLiveDoorbell();
+    clearTimeout(doorbellTimer);
     var el = $('#takeover');
     el.className = 'takeover ' + (cls || '');
+    el.removeAttribute('aria-label');
     el.innerHTML = html;
     el.classList.add('is-open');
     App.closeSheet();
@@ -17,11 +43,74 @@
     return el;
   }
   function closeTakeover() {
+    stopLiveDoorbell();
     var el = $('#takeover');
     el.classList.remove('is-open');
+    el.removeAttribute('aria-label');
     el.innerHTML = '';
   }
   App.closeTakeover = closeTakeover;
+
+  function doorbellCameraUrl(id) {
+    return App.keyed('/api/camera/' + encodeURIComponent(id) + '?w=1200&t=' + Date.now());
+  }
+
+  // Live doorbell view: full-screen camera snapshots refreshed every 3 seconds.
+  // Close after 30 seconds or on Dismiss. A new press replaces the current view and restarts the timer.
+  App.doorbellLive = function (info) {
+    info = info || {};
+    var fd = D.frontDoor;
+    var camera = info.camera && info.camera.id ? info.camera : (fd && fd.camera);
+    if (!camera || !camera.id) return;
+    var entityId = info.entity_id || (fd && fd.doorbell && fd.doorbell.entity_id) || camera.id;
+    // The event entity and the activity sensor can report the same Ring press with
+    // different timestamp precision. Match them by second so one press opens once.
+    var pressedMs = Date.parse(info.pressed_at || info.at || '');
+    var key = isFinite(pressedMs) ? 'bell|' + Math.floor(pressedMs / 1000) : entityId + '|' + (info.pressed_at || info.at || '');
+    if (key === liveDoorbellKey) return;
+    liveDoorbellKey = key;
+    var now = App.now();
+    var windowMs = Number(info.windowMs) > 0 ? Number(info.windowMs) : App.doorbellWindow;
+    var totalSec = Math.round(windowMs / 1000);
+    var available = camera.available !== false;
+    var el = takeover(
+      '<div class="tk-cam">' +
+        '<img data-doorbell-cam' + (available ? ' src="' + doorbellCameraUrl(camera.id) + '"' : ' hidden') + ' alt="">' +
+        '<div class="tk-cam-off"' + (available ? ' hidden' : '') + '>' + App.icon('camera', 64) + '<span>Doorbell camera unavailable</span></div>' +
+        '<span class="tk-live"><i></i>LIVE · Front Door</span>' +
+      '</div>' +
+      '<div class="tk-door">' +
+        '<div class="label label--light">' + App.icon('bell', 20) + ' Doorbell · ' + App.fmt.time(now) + '</div>' +
+        '<h1 class="serif tk-title">Someone’s at<br>the front door</h1>' +
+        '<div class="tk-actions">' +
+          '<button type="button" class="tk-btn tk-btn--solid" data-dismiss>' + App.icon('x', 30) + '<span>Dismiss</span></button>' +
+          '<span class="tk-count" aria-hidden="true">Closes in ' + totalSec + 's</span>' +
+        '</div>' +
+      '</div>', 'takeover--door takeover--doorlive');
+    App.resetIdle();
+    el.setAttribute('aria-label', 'Doorbell live view');
+    var img = el.querySelector('img[data-doorbell-cam]');
+    var off = el.querySelector('.tk-cam-off');
+    img.addEventListener('load', function () { img.hidden = false; off.hidden = true; });
+    img.addEventListener('error', function () { img.hidden = true; off.hidden = false; });
+    function paintCamera() {
+      var latest = D.frontDoor && D.frontDoor.camera;
+      var cam = latest && latest.id === camera.id ? latest : camera;
+      if (cam.available === false) { img.hidden = true; off.hidden = false; return; }
+      img.src = doorbellCameraUrl(cam.id);
+    }
+    el.querySelector('[data-dismiss]').addEventListener('click', function () { closeTakeover(); });
+    var deadline = Date.now() + windowMs;
+    var countEl = el.querySelector('.tk-count');
+    liveDoorbell = {
+      timer: setTimeout(function () { closeTakeover(); }, windowMs),
+      tick: setInterval(function () {
+        var left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        if (countEl) countEl.textContent = 'Closes in ' + left + 's';
+      }, 500),
+      refresh: setInterval(paintCamera, DOORBELL_REFRESH_MS)
+    };
+  };
 
   var doorbellTimer;
   App.doorbell = function () {
@@ -100,7 +189,7 @@
   App.garageOpenAlert = function () {
     App.setDevice('g-door', { state: 'open' });
     App.banner({
-      icon: 'garage', title: 'Garage open for 15 min', sub: 'No one is in the garage · Wes is 12 min away',
+      icon: 'garage', title: 'Garage open for 15 min', sub: 'No one is in the garage',
       action: 'Close garage', dismiss: 'Leave open',
       onAction: function () { App.openGarageSheet(); }
     });
@@ -133,13 +222,27 @@
       '</div>';
   }
   App.openDemo = function () {
+    if (!demoEnabled()) return;
     var el = $('#demo');
     el.innerHTML = demoHTML();
     el.classList.add('is-open');
   };
   function closeDemo() { $('#demo').classList.remove('is-open'); }
 
+  // The static demo advertises its drawer; a live page keeps the clock as a clock.
+  function syncDemoUi() {
+    var enabled = demoEnabled();
+    var clock = $('#railClock');
+    if (clock) {
+      clock.setAttribute('aria-label', enabled ? 'Clock — press and hold for demo controls' : 'Clock');
+      // On a live page the clock has no action; keep it as a clock, not a dead button.
+      clock.disabled = !enabled;
+    }
+    if (!enabled) closeDemo();
+  }
+
   function demoClick(e) {
+    if (!demoEnabled()) { closeDemo(); return; }
     var b = e.target.closest('button');
     if (!b) { if (e.target === $('#demo')) closeDemo(); return; }
     if (b.hasAttribute('data-demo-close')) return closeDemo();
@@ -166,17 +269,21 @@
   }
 
   App.on('ready', function () {
+    syncDemoUi();
     $('#demo').addEventListener('click', demoClick);
-    App.hold($('#railClock'), 700, { done: App.openDemo });
+    App.hold($('#railClock'), 700, { done: App.openDemo, enabled: demoEnabled });
     document.addEventListener('keydown', function (e) {
       if (e.target.tagName === 'INPUT') return;
       var k = e.key.toLowerCase();
-      if (k === 'd') { $('#demo').classList.contains('is-open') ? closeDemo() : App.openDemo(); }
+      if (k === 'd' && demoEnabled()) { $('#demo').classList.contains('is-open') ? closeDemo() : App.openDemo(); }
       if (k === 'a') App.setMode('ambient');
       if (k === 'n') App.setMode('night');
       if (k === 'escape') { closeDemo(); App.closeSheet(); }
-      var views = ['home', 'calendar', 'tasks', 'shopping', 'photos', 'control', 'agents'];
-      if (k >= '1' && k <= '7') App.go(views[+k - 1]);
+      var views = ['home', 'calendar', 'tasks', 'photos', 'cameras', 'control', 'media', 'notes'];
+      if (k >= '1' && k <= '8') App.go(views[+k - 1]);
     });
   });
+
+  // A live snapshot closes any open drawer and stops advertising it.
+  App.on('data', syncDemoUi);
 })();

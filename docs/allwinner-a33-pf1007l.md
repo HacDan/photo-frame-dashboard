@@ -883,3 +883,63 @@ hand has root.
 They are for this exact PF1007L hardware family: start with the device checks
 and keep the original card and Android firmware backup before attempting the
 Linux route.
+
+## Set the network hostname
+
+Android sends its DHCP hostname from `net.hostname`. On this rooted unit,
+`ro.debuggable=1`, so `/data/local.prop` is read at boot. This keeps the name
+across reboots without a `/system` write:
+
+```sh
+adb shell 'printf "net.hostname=mh-kitchenframe-01\n" > /data/local.prop'
+adb shell 'chmod 600 /data/local.prop; chown root:root /data/local.prop'
+adb shell 'setprop net.hostname mh-kitchenframe-01'
+adb reboot
+adb shell getprop net.hostname
+```
+
+Use a valid hostname: letters, digits and hyphens, with no spaces. The file
+does not survive a factory reset or an OTA that clears userdata.
+
+To confirm the DHCP request, run this on a host on the same VLAN while the
+frame reconnects:
+
+```sh
+sudo tcpdump -i <interface> -n -vv 'udp port 67 or udp port 68'
+```
+
+The Discover and Request must contain
+`Hostname (12), length ...: "mh-kitchenframe-01"`.
+
+This is separate from `settings global device_name`, which is the Android
+device/Bluetooth name. A router that shows the device name can still show the
+old value. Reserve the frame by hostname if the router supports it; the Wi-Fi
+MAC and address can change after a reconnect.
+
+## Keep the CPU governor on `performance`
+
+The kiosk app (`MainActivity.applyCpuMode`) sets the CPU governor from the app
+process, not from an init script: this firmware has no `init.d`, `/system/etc/init`,
+Magisk or `install-recovery` hook. On each start, and again every 30 seconds, it
+runs `/system/xbin/su` with uid `0` and writes the commands to stdin. `su -c` does
+not work on this build; it fails with `invalid uid/gid '-c'`.
+
+```sh
+for c in 0 1 2 3; do
+  echo 1 > /sys/devices/system/cpu/cpu$c/online
+  echo performance > /sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor
+done
+```
+
+The kernel hotplug still parks idle cores, so `online` can read `0` or `0-1`
+even though the app writes all four every pass. Every core that is online keeps
+`performance`. After a reboot, check:
+
+```sh
+adb shell 'cat /sys/devices/system/cpu/online; for c in 0 1 2 3; do echo cpu$c \
+  $(cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor 2>/dev/null); done; \
+  cat /sys/class/thermal/thermal_zone*/temp'
+```
+
+The governor survives a reboot because the app reapplies it; it is not stored in
+firmware. The frame held 47–48 °C with this setting.

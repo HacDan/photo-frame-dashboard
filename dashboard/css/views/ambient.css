@@ -1,23 +1,26 @@
 /* Ambient (idle photo frame) */
-.ambient { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 65; background: #000; display: none; color: #fff; cursor: pointer; }
+.ambient { --amb-clock-size: 129px; position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 65; background: #000; display: none; color: #fff; cursor: pointer; }
+.ambient, .ambient * { touch-action: none; }
 .stage[data-mode="ambient"] .ambient { display: block; }
 .amb-stage { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
-.amb-scrim { position: absolute; left: 0; right: 0; bottom: 0; height: 60%; background: linear-gradient(0deg, rgba(0, 0, 0, .75), rgba(0, 0, 0, 0)); pointer-events: none; }
+/* Follow the clock size and fade above the info block at the bottom. */
+.amb-scrim { position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--amb-clock-size) * 2.6); background: linear-gradient(0deg, rgba(0, 0, 0, .82) 0%, rgba(0, 0, 0, .48) 62%, rgba(0, 0, 0, 0) 100%); pointer-events: none; }
 .amb-info { position: absolute; left: 60px; right: 60px; bottom: 48px; display: flex; justify-content: space-between; align-items: flex-end; }
-.amb-time { font-size: 230px; line-height: .78; letter-spacing: -.04em; }
-.amb-date { font-family: var(--serif); font-size: 38px; margin-top: 16px; }
+.amb-time { font-size: var(--amb-clock-size); line-height: .78; letter-spacing: -.04em; }
+.amb-date { font-family: var(--serif); font-size: 30px; margin-top: 16px; }
 .amb-right { display: flex; flex-direction: column; align-items: flex-end; gap: 14px; }
 .amb-wx { display: flex; align-items: center; gap: 12px; }
 .amb-wx .num { font-size: 72px; line-height: .8; }
 .amb-wx small { font-family: var(--serif); font-size: 26px; font-style: italic; max-width: 220px; line-height: 1.05; }
+.amb-wx--missing small { font-family: var(--sans); font-size: 18px; font-weight: 700; font-style: normal; letter-spacing: .04em; }
 .amb-next {
   display: inline-flex; align-items: center; gap: 10px; height: 52px; padding: 0 20px; border-radius: 999px;
-  background: rgba(255, 255, 255, .16);
+  background: rgba(255, 255, 255, .16); max-width: 620px;
   font-size: 20px; font-weight: 700;
 }
-.amb-next i { width: 12px; height: 12px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 2px #fff; }
-.amb-who { display: flex; gap: 8px; }
-.amb-who .avatar--away { background: rgba(0, 0, 0, .3); }
+.amb-next i { width: 12px; height: 12px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 2px #fff; flex: none; }
+.amb-next-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.amb-src { display: inline-block; padding: 7px 14px; border-radius: 999px; background: rgba(0, 0, 0, .5); font-size: 15px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: #FFB000; }
 
 /* Night (dim red clock) — kept above a minimum readable brightness */
 .night { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 66; background: #000; display: none; place-items: center; cursor: pointer; }
@@ -27,3 +30,4 @@
 .nt-line { margin-top: 34px; font-size: 26px; display: flex; align-items: center; justify-content: center; gap: 10px; color: #A02618; }
 .nt-line b { color: #C22C1C; }
 .nt-lock { margin-top: 18px; font-size: 18px; display: flex; align-items: center; justify-content: center; gap: 8px; color: #7A1D12; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.nt-src { display: inline-block; margin-top: 16px; padding: 6px 12px; border-radius: 999px; background: rgba(0, 0, 0, .55); font-size: 14px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: #C2543C; }

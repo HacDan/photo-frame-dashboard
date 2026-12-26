@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Builds kiosk/build/homehq.apk without Gradle. Needs JDK 17 + Android build-tools 34 + platform 34:
+# Builds kiosk/build/homehq.apk without Gradle. Needs a JDK (17+), Android build-tools, and
+# platform 34. The newest installed build-tools is used; 34.0.0's d8 crashes on JDK 21 and newer,
+# so install a newer one:
 #   brew install --cask android-commandlinetools
-#   sdkmanager --sdk_root=$ANDROID_HOME "build-tools;34.0.0" "platforms;android-34"
+#   sdkmanager --sdk_root=$ANDROID_HOME "build-tools;36.1.0" "platforms;android-34"
 # Ubuntu 24.04 (multiverse), with ANDROID_HOME=/usr/lib/android-sdk:
 #   sudo apt install openjdk-17-jdk-headless zip google-android-build-tools-34.0.0-installer \
 #     google-android-platform-34-installer
@@ -11,9 +13,47 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
-# d8 from build-tools 34 crashes (NullPointerException) on classes from some newer JDKs; then
-# point BUILD_TOOLS at a newer version, e.g. BUILD_TOOLS=$ANDROID_HOME/build-tools/36.1.0
-BT="${BUILD_TOOLS:-$ANDROID_HOME/build-tools/34.0.0}"
+SUGGESTED_BT="36.1.0"
+# d8 from build-tools 34 crashes (NullPointerException) on classes from newer JDKs, so use the
+# newest installed build-tools. Pin a specific one with BUILD_TOOLS=<dir>.
+if [ -n "${BUILD_TOOLS:-}" ]; then
+  BT="${BUILD_TOOLS%/}"
+else
+  BT=""
+  names=""
+  stable=""
+  for dir in "$ANDROID_HOME"/build-tools/*; do
+    if [ ! -x "$dir/aapt2" ] || [ ! -x "$dir/d8" ] ||
+      [ ! -x "$dir/zipalign" ] || [ ! -x "$dir/apksigner" ]; then
+      continue
+    fi
+    names="$names${dir##*/}"$'\n'
+    case "${dir##*/}" in *-*) ;; *) stable="$stable${dir##*/}"$'\n' ;; esac
+  done
+  [ -n "$stable" ] && names="$stable"
+  if [ -n "$names" ]; then
+    newest=$(printf '%s' "$names" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+    BT="$ANDROID_HOME/build-tools/$newest"
+  fi
+fi
+if [ -z "$BT" ]; then
+  echo "No Android build-tools under $ANDROID_HOME/build-tools;" \
+    "install one, e.g. sdkmanager \"build-tools;$SUGGESTED_BT\"" >&2
+  exit 1
+fi
+# Fail before `rm -rf build` when build-tools 34 is chosen on a JDK its d8 cannot handle.
+bt_major="${BT##*/}"
+bt_major="${bt_major%%.*}"
+jdk_major=$(javac -version 2>&1 |
+  awk 'NR == 1 { n = split($2, v, "."); print (v[1] == 1 && n > 1) ? v[2] : v[1] }') || jdk_major=""
+jdk_major="${jdk_major%%[!0-9]*}"
+if [ -n "$jdk_major" ] && [ "$jdk_major" -ge 21 ] 2>/dev/null &&
+  [ "$bt_major" -le 34 ] 2>/dev/null; then
+  echo "build-tools ${BT##*/} d8 crashes on JDK $jdk_major;" \
+    "install build-tools $SUGGESTED_BT and retry" >&2
+  exit 1
+fi
+echo "Using build-tools ${BT##*/}"
 JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 KS="$HOME/.android/debug.keystore"
 

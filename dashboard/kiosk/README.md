@@ -47,7 +47,9 @@ property writes from an app, and the attempt fails quietly while the splash stay
 
 ## Dashboard URL
 
-The kiosk opens the hosted demo dashboard by default. To show your own, save its URL once:
+The kiosk opens the hosted demo dashboard by default. That demo is a static copy with mock data
+and a fixed 3:18 PM clock, so it cannot show live Home Assistant data. Use the local dashboard for
+real time, weather and calendar data. To show your own, save its URL once:
 
 ```sh
 adb shell am start -n com.wesbos.homehq/.MainActivity --es url https://your-dashboard/
@@ -55,6 +57,19 @@ adb shell am start -n com.wesbos.homehq/.MainActivity --es url https://your-dash
 
 `scripts/set-kiosk-url.sh <url>` from the repository root does the same, and prints the saved
 URL when run without one.
+
+For the live dashboard, use the Docker host and its access key:
+
+```sh
+dashboard/scripts/frame-url.sh --set
+```
+
+Set `HOMEHQ_PUBLIC_HOST` in `dashboard/.env` to the Docker host's LAN IP. The script saves
+`http://<Docker-host-LAN-IP>:<port>/?key=<key>` in the kiosk; the port is 8787 by default and
+follows `HOMEHQ_PORT`. The key is a dashboard access key,
+not the Home Assistant token; the token stays on the Docker host. The URL is stored in the kiosk
+preferences, so anyone with ADB on the frame can read the key. Change `HOMEHQ_KEY` and rerun the
+script if it leaks. See `dashboard/README.md`.
 
 Every later launch, including after a reboot, opens the saved URL. Links that other apps open
 in the kiosk, such as a sign-in page, are shown but not saved.
@@ -77,8 +92,9 @@ other machine is needed, and the page loads without Wi-Fi. Every other URL, incl
 own API calls, goes to the network as usual. ES modules work, which a `file://` page can't do, and
 `localStorage` belongs to the `http://127.0.0.1:8765` origin. A query string
 (`http://127.0.0.1:8765/?room=kitchen`) reaches the page unchanged; quote the URL in `adb shell`.
-Don't put API keys or tokens in the bundled files or the saved URL: anyone with ADB on the frame
-can read them, and so can any page shown at that origin. Keep them on a server
+Don't put the Home Assistant token or other API tokens in the bundled files or the saved URL.
+The live dashboard URL does include a separate LAN access key; anyone with ADB on the frame can
+read it, so change it if it leaks. Keep the HA token on the server
 ([building-for-the-frame.md](../../docs/building-for-the-frame.md)).
 To change the page, rebuild and `adb install -r`. Without `KIOSK_SITE` the APK bundles nothing
 and the address answers 404.
@@ -312,10 +328,6 @@ adb shell am start -n com.wesbos.homehq/.MainActivity
 Seen on an Android 6 Runxion (WebView 107). Changing the zone in Android Settings has not been
 compared.
 
-The hosted demo sets its own clock to 3:18 PM each time it loads (`App.setTime(15, 18)` in
-`dashboard/js/app.js`), so it can show the wrong time on a frame whose clock is right. Press and
-hold the sidebar clock, then tap **Real time** in Demo controls.
-
 ## Build and install
 
 Host-only navigation regression checks need Python 3 and a JDK on `PATH`:
@@ -330,8 +342,10 @@ permission fakes. The lifecycle test compiles the actual dashboard lifecycle/ret
 methods with Android fakes. Neither proves Android service binding, real gesture delivery,
 WebView implementation behavior or reboot behavior.
 
-Use JDK 17, Android build-tools 34.0.0, and platform 34. On Ubuntu 24.04, the apt packages listed
-at the top of `build.sh` install all three, with `ANDROID_HOME=/usr/lib/android-sdk`. From `dashboard/`:
+Use a JDK (17 or newer), Android build-tools, and platform 34. `build.sh` uses the newest installed
+build-tools: 34.0.0's `d8` crashes on JDK 21 and newer, so install 36.1.0 or newer there. On
+Ubuntu 24.04, the apt packages listed at the top of `build.sh` install all three, with
+`ANDROID_HOME=/usr/lib/android-sdk`. From `dashboard/`:
 
 ```sh
 ANDROID_HOME=/path/to/android-sdk bash kiosk/build.sh

@@ -1,4 +1,5 @@
 // Mock data for the prototype. Everything is relative to "today" so the demo always looks current.
+import { CATALOG as catalog, USUALS as usuals } from './shopping-shared.js';
 window.DATA = (function () {
   var base = new Date();
   base.setHours(0, 0, 0, 0);
@@ -194,25 +195,6 @@ window.DATA = (function () {
     g('Butter', 'Dairy & Eggs', 1, 'grocer', true),
     g('Tortillas', 'Bakery', 1, 'grocer', true)
   ];
-  var catalog = [
-    ['Apples', 'Produce'], ['Avocados', 'Produce'], ['Bananas', 'Produce'], ['Baby spinach', 'Produce'], ['Blueberries', 'Produce'],
-    ['Broccoli', 'Produce'], ['Carrots', 'Produce'], ['Cucumber', 'Produce'], ['Garlic', 'Produce'], ['Grapes', 'Produce'],
-    ['Lemons', 'Produce'], ['Limes', 'Produce'], ['Onions', 'Produce'], ['Potatoes', 'Produce'], ['Strawberries', 'Produce'],
-    ['Tomatoes', 'Produce'], ['Bread', 'Bakery'], ['Bagels', 'Bakery'], ['Croissants', 'Bakery'], ['Sourdough loaf', 'Bakery'],
-    ['Tortillas', 'Bakery'], ['Hamburger buns', 'Bakery'], ['Bacon', 'Meat & Fish'], ['Chicken breasts', 'Meat & Fish'],
-    ['Chicken thighs', 'Meat & Fish'], ['Ground beef', 'Meat & Fish'], ['Salmon fillets', 'Meat & Fish'], ['Shrimp', 'Meat & Fish'],
-    ['Butter', 'Dairy & Eggs'], ['Cheddar', 'Dairy & Eggs'], ['Cream cheese', 'Dairy & Eggs'], ['Eggs', 'Dairy & Eggs'],
-    ['Greek yogurt', 'Dairy & Eggs'], ['Milk 2%', 'Dairy & Eggs'], ['Oat milk', 'Dairy & Eggs'], ['Parmesan', 'Dairy & Eggs'],
-    ['Black beans', 'Pantry'], ['Cereal', 'Pantry'], ['Coffee beans', 'Pantry'], ['Flour', 'Pantry'], ['Honey', 'Pantry'],
-    ['Maple syrup', 'Pantry'], ['Olive oil', 'Pantry'], ['Pasta sauce', 'Pantry'], ['Peanut butter', 'Pantry'], ['Rice', 'Pantry'],
-    ['Rigatoni', 'Pantry'], ['Spaghetti', 'Pantry'], ['Sugar', 'Pantry'], ['Tea', 'Pantry'], ['Frozen peas', 'Frozen'],
-    ['Frozen berries', 'Frozen'], ['Ice cream', 'Frozen'], ['Pizza', 'Frozen'], ['Waffles', 'Frozen'], ['Chips', 'Snacks'],
-    ['Crackers', 'Snacks'], ['Dark chocolate', 'Snacks'], ['Goldfish crackers', 'Snacks'], ['Granola bars', 'Snacks'],
-    ['Popcorn', 'Snacks'], ['Dish soap', 'Household'], ['Dishwasher pods', 'Household'], ['Garbage bags', 'Household'],
-    ['Laundry detergent', 'Household'], ['Paper towels', 'Household'], ['Toilet paper', 'Household'], ['Toothpaste', 'Household']
-  ];
-  var usuals = ['Milk 2%', 'Eggs', 'Bananas', 'Bread', 'Apples', 'Coffee beans', 'Greek yogurt', 'Cheddar', 'Butter', 'Baby spinach', 'Chicken thighs', 'Paper towels'];
-
   // ---------------------------------------------------------------- home control
   var rooms = [
     { id: 'kitchen', name: 'Kitchen' },
@@ -242,12 +224,33 @@ window.DATA = (function () {
     { id: 'y-back', room: 'yard', type: 'lock', name: 'Back Door', locked: true },
     { id: 'y-flood', room: 'yard', type: 'light', name: 'Floodlight', on: false, level: 100 }
   ];
-  var climate = { current: 20.5, set: 21.5, mode: 'heat', humidity: 42, outside: 14 };
   var media = { room: 'Kitchen', title: 'Harvest Moon', artist: 'Neil Young', playing: true, volume: 35, seed: 'harvest-vinyl' };
+  var mediaPlayers = [
+    {
+      entity_id: 'media_player.living_room_tv', name: 'Living Room TV', remote: 'remote.living_room_tv', remoteAvailable: true,
+      state: 'playing', playing: true, title: 'Harvest Moon', artist: 'Neil Young', appName: 'YouTube', source: 'YouTube',
+      sources: ['Home', 'AV', 'Apple TV', 'Backdrops', 'Hulu', 'Live TV', 'Netflix', 'Nintendo Switch', 'Peacock TV',
+        'Plex - Free Movies & TV', 'Prime Video', 'SHIELD', 'Streaming box', 'Yippee TV: Christian Streaming', 'YouTube', 'YouTube TV'],
+      volume: 35, muted: false, available: true, artwork: '', seed: 'harvest-vinyl',
+      canPlayPause: true, canSetVolume: false, canStepVolume: true, canMute: true,
+      canTurnOn: true, canTurnOff: true, canSelectSource: true
+    },
+    {
+      entity_id: 'media_player.shield_2', name: 'Living Room Shield', remote: '', remoteAvailable: false,
+      state: 'idle', playing: false, title: 'Plex', artist: 'Ready to play', appName: 'Plex', source: '', sources: [],
+      volume: 20, muted: false, available: true, artwork: '', seed: 'driveway-maple',
+      canPlayPause: true, canSetVolume: true, canStepVolume: false, canMute: true,
+      canTurnOn: true, canTurnOff: true, canSelectSource: false
+    }
+  ];
   var cameras = [
     { id: 'c-front', name: 'Front Porch', seed: 'porch-steps' },
-    { id: 'c-drive', name: 'Driveway', seed: 'driveway-maple' },
-    { id: 'c-yard', name: 'Backyard', seed: 'garden-yard' }
+    { id: 'c-garage', name: 'Garage', seed: 'driveway-maple', featured: true },
+    { id: 'c-living', name: 'Living Room', seed: 'living-room' },
+    { id: 'c-kitchen', name: 'Kitchen', seed: 'garden-yard' },
+    { id: 'c-hall', name: 'Hallway', seed: 'hallway' },
+    { id: 'c-base', name: 'Basement', seed: 'basement' },
+    { id: 'c-alcove', name: 'Upstairs Alcove', seed: 'upstairs-alcove' }
   ];
   var scenes = [
     { id: 'morning', name: 'Morning', icon: 'sunrise', set: { 'k-pend': 100, 'k-under': 80, 'l-blinds': 100, 'l-lamp': 0, 'u-hall': 60 } },
@@ -258,9 +261,10 @@ window.DATA = (function () {
   ];
 
   // ---------------------------------------------------------------- weather (index = hour of day)
+  // Fahrenheit, like the live weather.
   var weather = {
-    hi: 17, lo: 8, feels: -2, humidity: 71, wind: 18,
-    t: [9, 9, 8, 8, 8, 8, 9, 10, 11, 12, 13, 15, 16, 17, 16, 15, 14, 13, 12, 12, 11, 10, 10, 9],
+    hi: 63, lo: 46, feels: 28, humidity: 71, wind: 11,
+    t: [48, 48, 46, 46, 46, 46, 48, 50, 52, 54, 55, 59, 61, 63, 61, 59, 57, 55, 54, 54, 52, 50, 50, 48],
     c: ['moon', 'moon', 'moon', 'moon', 'moon', 'moon', 'partly', 'partly', 'sun', 'sun', 'sun', 'partly', 'partly', 'cloud', 'cloud', 'cloud', 'rain', 'rain', 'rain', 'rain', 'cloud', 'cloud', 'moon', 'moon'],
     p: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 10, 20, 25, 40, 80, 90, 70, 55, 20, 10, 0, 0]
   };
@@ -291,59 +295,14 @@ window.DATA = (function () {
     { seed: 'pumpkins', o: 'l', date: '2025-10-25', place: "Chudleigh's", from: 'maya', tag: 'fall25' }
   ];
 
-  // ---------------------------------------------------------------- AI agent usage (CodexBar-style)
-  // left = minutes until the window resets; win = window length in minutes (for pace)
-  var H5 = 300, DAY = 1440, WEEK = 10080, MONTH = 43200;
-  var agents = [
-    {
-      id: 'claude', name: 'Claude', plan: 'Max 20×', color: '#D97757', rgb: '217 119 87', status: 'ok',
-      meters: [
-        { label: 'Session', win: H5, used: 62, left: 134 },
-        { label: 'Weekly · all models', win: WEEK, used: 41, left: 4680 }
-      ],
-      tokens: 3.1, cost: 21.4, week: [2.2, 3.8, 2.9, 4.4, 1.6, 0.8, 3.1]
-    },
-    {
-      id: 'codex', name: 'Codex', plan: 'ChatGPT Pro', color: '#10A37F', rgb: '16 163 127', status: 'ok',
-      meters: [
-        { label: 'Session', win: H5, used: 88, left: 38 },
-        { label: 'Weekly', win: WEEK, used: 57, left: 7320 }
-      ],
-      tokens: 4.6, cost: 17.9, week: [3.1, 2.4, 5.2, 4.0, 2.2, 1.1, 4.6]
-    },
-    {
-      id: 'cursor', name: 'Cursor', plan: 'Pro+', color: '#111111', rgb: '17 17 17', status: 'ok',
-      meters: [
-        { label: 'Included usage', win: MONTH, used: 76, left: 17280, detail: '$45.60 of $60' },
-        { label: 'On-demand', win: MONTH, used: 16, left: 17280, detail: '$8.20 of $50 cap' }
-      ],
-      tokens: 1.8, cost: 6.3, week: [1.2, 1.9, 0.7, 2.3, 1.5, 0.4, 1.8]
-    },
-    {
-      id: 'gemini', name: 'Gemini', plan: 'AI Ultra', color: '#3F6FE4', rgb: '63 111 228', status: 'ok',
-      meters: [
-        { label: 'Requests · daily', win: DAY, used: 16, left: 522, detail: '320 of 2,000' },
-        { label: 'Pro model · daily', win: DAY, used: 52, left: 522, detail: '104 of 200' }
-      ],
-      tokens: 0.9, cost: 0, week: [0.4, 1.1, 0.6, 0.2, 0.9, 1.3, 0.9]
-    },
-    {
-      id: 'copilot', name: 'Copilot', plan: 'Pro+', color: '#8957E5', rgb: '137 87 229', status: 'degraded', incident: 'Elevated errors on coding agent',
-      meters: [
-        { label: 'Premium requests', win: MONTH, used: 75, left: 17280, detail: '1,124 of 1,500' },
-        { label: 'Coding agent', win: MONTH, used: 38, left: 17280, detail: '19 of 50 sessions' }
-      ],
-      tokens: 1.2, cost: 0, week: [0.9, 1.4, 1.1, 0.8, 1.6, 0.3, 1.2]
-    }
-  ];
-
   return {
     people: people, family: family, ALL: ALL,
     events: events, busyExtras: busyExtras,
     routines: routines, chores: chores, stars: stars, week: week,
     stores: stores, catOrder: catOrder, groceries: groceries, catalog: catalog, usuals: usuals,
-    rooms: rooms, devices: devices, climate: climate, media: media, cameras: cameras, scenes: scenes,
-    weather: weather, photos: photos, agents: agents,
+    rooms: rooms, devices: devices, media: media, mediaPlayers: mediaPlayers, cameras: cameras, scenes: scenes,
+    weather: weather, photos: photos,
+    dinner: { configured: true, meal: 'Lemon chicken', rawTitle: 'Dinner: Lemon chicken', allDay: true },
     _gid: function () { return 'g' + (++gid); },
     _eid: function () { return 'e' + (++n); }
   };

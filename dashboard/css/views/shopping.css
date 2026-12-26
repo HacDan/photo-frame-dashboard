@@ -4,6 +4,49 @@
 .s-head h1 { font-size: 64px; line-height: .95; }
 .s-count { margin-right: auto; font-size: 22px; color: var(--mute); padding-top: 22px; }
 .s-count .num { font-size: 34px; color: var(--ink); }
+.s-stores[hidden] { display: none; }
+.s-stores button { display: inline-flex; align-items: center; gap: 7px; }
+.s-store-lab { display: inline-flex; flex-direction: column; align-items: flex-start; line-height: 1.05; font-size: 15px; }
+.s-store-lab small { font-size: 10px; letter-spacing: .06em; opacity: .68; }
+.s-order-btn {
+  flex: none; display: inline-flex; align-items: center; gap: 8px;
+  min-height: 52px; padding: 0 18px; border-radius: 999px;
+  background: var(--paper-2);
+  font-size: 15px; font-weight: 800; font-stretch: 78%;
+  letter-spacing: .07em; text-transform: uppercase;
+}
+.s-order-btn[hidden] { display: none; }
+.s-order-btn:active { background: var(--line); }
+
+.sheet.s-order-modal { max-height: 720px; overflow: hidden; display: flex; flex-direction: column; }
+.s-order-sheet { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 26px 32px 24px; }
+.s-order-sheet > :not(.s-order-list) { flex: none; }
+.s-order-p { margin-bottom: 14px; font-size: 18px; }
+.s-order-list {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding-right: 4px; display: flex; flex-direction: column; gap: 6px;
+}
+.s-order-row {
+  display: flex; align-items: center; gap: 10px;
+  min-height: 58px; padding: 4px 6px 4px 12px;
+  border-radius: 14px; background: var(--card);
+}
+.s-order-row b { flex: 1; min-width: 0; font-size: 19px; font-weight: 700; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.s-order-num { flex: none; width: 20px; text-align: right; font-size: 17px; color: var(--mute); }
+.s-order-btns { flex: none; display: flex; gap: 6px; }
+.icon-btn.s-order-move { width: 48px; height: 48px; border-color: transparent; background: var(--paper-2); }
+.icon-btn.s-order-move:active { background: var(--line); }
+.s-order-move:disabled { opacity: .28; }
+.s-order-row--fixed { background: var(--paper-2); color: var(--ink-2); }
+.s-order-fixed { flex: none; padding-right: 10px; font-size: 12px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); }
+.s-order-reset {
+  margin-top: 8px; min-height: 44px; padding: 0 2px;
+  font-size: 14px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase;
+  text-decoration: underline; text-underline-offset: 4px;
+}
+.s-order-reset:disabled { opacity: .32; text-decoration: none; }
+.s-order-actions { margin-top: 10px; }
+.s-order-actions .btn:disabled { opacity: .4; }
 
 .s-list { min-height: 0; overflow-y: auto; padding-bottom: 110px; }
 .s-cat { margin-bottom: 14px; }
@@ -14,6 +57,15 @@
   max-height: 120px; overflow: hidden;
 }
 .s-row.is-flash { background: rgb(var(--warm-rgb) / .45); }
+.s-row.is-moving { opacity: .5; }
+.s-move {
+  flex: none; min-height: 44px; padding: 0 12px; border-radius: 999px;
+  background: var(--paper-2); color: var(--ink-2);
+  font-size: 12px; font-weight: 800; font-stretch: 78%;
+  letter-spacing: .05em; text-transform: uppercase; white-space: nowrap;
+}
+.s-move:active { background: var(--line); }
+.s-move:disabled { opacity: .4; }
 .s-hit { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; gap: 14px; padding: 0 10px 0 4px; }
 .s-box {
   width: 40px; height: 40px; border-radius: 12px; flex: none;
@@ -27,6 +79,7 @@
 .s-qty { display: flex; align-items: center; background: var(--paper-2); border-radius: 999px; margin-left: 4px; }
 .s-qty button { width: 60px; height: 60px; display: grid; place-items: center; border-radius: 50%; }
 .s-qty button:active { background: var(--line); }
+.s-qty button:disabled { opacity: .35; }
 .s-qty .num { min-width: 26px; text-align: center; font-size: 26px; }
 .s-row.is-checking .s-box { background: var(--ink); color: var(--paper); box-shadow: none; transform: scale(1.12); }
 .s-row.is-checking .s-name b { color: var(--mute); text-decoration: line-through; text-decoration-thickness: 3px; }

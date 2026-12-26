@@ -36,6 +36,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .label--light { color: rgba(255, 255, 255, .72); }
 .label--on { color: var(--c-ink); opacity: .8; }
+.live-demo {
+  font-size: 10px; font-weight: 800; letter-spacing: .08em;
+  padding: 2px 6px; border-radius: 999px;
+  background: var(--paper-2); color: var(--mute);
+}
 
 /* ---------------------------------------------------------------- stage (800 tall; width set by fit() in app.js, min 1280) */
 .stage {
@@ -49,6 +54,33 @@ ul { margin: 0; padding: 0; list-style: none; }
   display: grid;
   grid-template-columns: 76px 1fr;
 }
+
+/* ---------------------------------------------------------------- boot gate */
+.boot {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 200;
+  display: grid; place-items: center;
+  background: var(--paper); color: var(--ink);
+  opacity: 1; transition: opacity .3s var(--ease);
+}
+.boot.is-gone { opacity: 0; pointer-events: none; }
+.boot-card { width: 620px; max-width: calc(100vw - 80px); text-align: center; }
+.boot-label { justify-content: center; letter-spacing: .16em; }
+.boot-title { font-size: 76px; line-height: .95; margin: 18px 0 18px; }
+.boot-text { max-width: 470px; margin: 0 auto; font-size: 20px; line-height: 1.45; color: var(--ink-2); }
+.boot-foot { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 26px; font-size: 15px; color: var(--mute); }
+.boot-dot { width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--ok); animation: boot-pulse 1.4s ease-in-out infinite; }
+.boot.is-error .boot-dot { background: var(--alert); animation: none; }
+@keyframes boot-pulse { 50% { opacity: .25; } }
+.boot-btn {
+  min-height: var(--tap); margin-top: 22px; padding: 0 28px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 2px solid var(--ink); border-radius: 999px;
+  font-size: 17px; font-weight: 800; font-stretch: 75%; letter-spacing: .07em; text-transform: uppercase;
+}
+.boot-btn[hidden] { display: none; }
+.boot-btn:active { transform: scale(.96); }
+.boot-btn:disabled { opacity: .45; }
+.boot-clock { margin-top: 38px; font-size: 32px; color: var(--ink-2); }
 
 /* ---------------------------------------------------------------- rail */
 .rail {
@@ -72,7 +104,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .rail-clock.is-holding { background: var(--paper-2); }
 .rail-clock b { display: block; font-size: 24px; font-weight: 800; font-stretch: 62%; font-variant-numeric: tabular-nums; }
 .rail-clock span { font-size: 12px; font-weight: 700; letter-spacing: .1em; color: var(--mute); }
-
+.rail-clock:disabled { cursor: default; }
 /* ---------------------------------------------------------------- views */
 .views { position: relative; overflow: hidden; }
 .view { position: absolute; top: 0; right: 0; bottom: 0; left: 0; padding: var(--pad); content-visibility: hidden; z-index: 0; }
@@ -129,9 +161,6 @@ button.card:active, .h-hero:active, .h-photo:active { transform: scale(.985); }
 }
 .seg button.is-on { background: var(--ink); color: var(--paper); }
 .seg button .num { font-size: 19px; opacity: .6; margin-left: 4px; }
-.seg--dark { background: rgba(255, 255, 255, .1); }
-.seg--dark button { color: rgba(255, 255, 255, .75); }
-.seg--dark button.is-on { background: var(--paper); color: var(--ink); }
 .seg--glass { background: rgba(0, 0, 0, .35); }
 .seg--glass button { color: rgba(255, 255, 255, .85); }
 .seg--glass button.is-on { background: #fff; color: var(--ink); }
@@ -182,6 +211,24 @@ button.card:active, .h-hero:active, .h-photo:active { transform: scale(.985); }
 }
 .toast-undo:active { background: rgba(255, 255, 255, .28); }
 .toast:not(:has(.toast-undo)) { padding-right: 28px; }
+
+/* ---------------------------------------------------------------- stale live data */
+.live-status {
+  position: absolute; left: 92px; bottom: 18px; z-index: 40;
+  display: none; align-items: center; gap: 10px;
+  padding: 6px 8px 6px 16px; border-radius: 999px;
+  background: var(--ink); color: #fff;
+  font-size: 14px; font-weight: 700; letter-spacing: .01em;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .22);
+}
+.live-status.is-on { display: flex; }
+.live-status i { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--alert); }
+.live-status button {
+  min-height: var(--tap); padding: 0 20px; border-radius: 999px;
+  background: #fff; color: var(--ink);
+  font-size: 12px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase;
+}
+.live-status button:disabled { opacity: .5; }
 
 /* ---------------------------------------------------------------- sheets */
 .sheet-layer { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 50; pointer-events: none; }
@@ -237,6 +284,14 @@ button.card:active, .h-hero:active, .h-photo:active { transform: scale(.985); }
 .takeover--door { background: #000; color: #fff; }
 .tk-cam { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
 .tk-cam img { width: 100%; height: 100%; object-fit: cover; opacity: .9; }
+.tk-cam img[hidden] { display: none; }
+.tk-cam-off {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  display: grid; place-items: center; align-content: center; gap: 14px;
+  background: #111; color: rgba(255, 255, 255, .68); font-size: 22px; font-weight: 700;
+}
+.tk-cam-off[hidden] { display: none; }
+.tk-cam-off svg { opacity: .65; }
 .tk-cam::after { content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(90deg, rgba(0, 0, 0, .85) 0%, rgba(0, 0, 0, .35) 55%, rgba(0, 0, 0, 0) 100%); }
 .tk-live {
   z-index: 2;
@@ -248,7 +303,8 @@ button.card:active, .h-hero:active, .h-photo:active { transform: scale(.985); }
 .tk-live i { width: 10px; height: 10px; border-radius: 50%; background: var(--alert); }
 .tk-door { position: absolute; left: 40px; bottom: 40px; right: 40px; }
 .tk-title { font-size: 104px; line-height: .92; margin: 14px 0 34px; }
-.tk-actions { display: flex; gap: 14px; }
+.tk-actions { display: flex; align-items: center; gap: 14px; }
+.tk-count { color: rgba(255, 255, 255, .72); font-size: 17px; font-weight: 700; letter-spacing: .02em; font-variant-numeric: tabular-nums; }
 .tk-btn {
   position: relative; overflow: hidden;
   min-height: 96px; min-width: 200px; padding: 0 30px;
@@ -272,6 +328,8 @@ button.card:active, .h-hero:active, .h-photo:active { transform: scale(.985); }
 
 
 /* ---------------------------------------------------------------- demo drawer */
+/* The prototype drawer is for the static demo. A live frame must never show it. */
+html[data-homehq-service="1"] .demo { display: none; }
 .demo { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 90; pointer-events: none; }
 .demo.is-open { pointer-events: auto; background: rgba(0, 0, 0, .3); }
 .demo-panel {

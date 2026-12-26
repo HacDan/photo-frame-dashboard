@@ -6,6 +6,24 @@
   var $ = App.$ = function (s, r) { return (r || document).querySelector(s); };
   App.$$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
+  // LAN frame access: the saved kiosk URL carries ?key=... . Send it only to this app's API.
+  var keyMatch = /[?&]key=([^&]+)/.exec(window.location.search);
+  App.apiKey = '';
+  if (keyMatch) {
+    try { App.apiKey = decodeURIComponent(keyMatch[1]); } catch (e) { App.apiKey = keyMatch[1]; }
+  }
+  App.apiHeaders = function (headers) {
+    var h = headers || {};
+    if (App.apiKey) h['X-HomeHQ-Key'] = App.apiKey;
+    return h;
+  };
+  // An image tag cannot send the key as a header, so put it in the query string.
+  App.keyed = function (url) {
+    url = String(url || '');
+    if (!App.apiKey || url.slice(0, 5) !== '/api/') return url;
+    return url + (url.indexOf('?') < 0 ? '?' : '&') + 'key=' + encodeURIComponent(App.apiKey);
+  };
+
   // ------------------------------------------------------------ events
   var handlers = {};
   App.on = function (e, fn) { (handlers[e] = handlers[e] || []).push(fn); };
@@ -21,6 +39,7 @@
     App.emit('time');
     App.rerender();
   };
+  App.demoTime = function () { return offset !== 0; };
   App.dayStart = function (d) { var x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
   App.addDays = function (d, n) { var x = new Date(d); x.setDate(x.getDate() + n); return x; };
   App.sameDay = function (a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); };
@@ -82,7 +101,7 @@
   App.avatar = function (p, size, cls) {
     if (typeof p === 'string') p = App.person(p);
     size = size || 48;
-    return '<span class="avatar ' + (cls || '') + '" style="' + App.pstyle(p) + ';width:' + size + 'px;height:' + size + 'px;font-size:' + Math.round(size * 0.46) + 'px">' + (p.id === 'family' ? '★' : p.name[0]) + '</span>';
+    return '<span class="avatar ' + (cls || '') + '" style="' + App.pstyle(p) + ';width:' + size + 'px;height:' + size + 'px;font-size:' + Math.round(size * 0.46) + 'px">' + (p.id === 'family' ? '★' : App.esc(String(p.name || '?').charAt(0))) + '</span>';
   };
   App.dots = function (ids, size) {
     return '<span class="dots">' + ids.map(function (id) { return '<i style="' + App.pstyle(id) + (size ? ';width:' + size + 'px;height:' + size + 'px' : '') + '"></i>'; }).join('') + '</span>';
@@ -128,24 +147,30 @@
     for (var i = 0; i < D.routines.length; i++) if (h >= D.routines[i].from && h < D.routines[i].to) return D.routines[i];
     return D.routines[2];
   };
+  // Temperatures are Fahrenheit. Advice thresholds match a Vermont winter.
   App.weatherNow = function () {
     var W = D.weather, h = App.now().getHours();
+    var labels = { sun: 'Sunny', moon: 'Clear', partly: 'Partly cloudy', cloud: 'Overcast', rain: 'Rain', snow: 'Snow' };
     var rainAt = -1;
     for (var i = h; i < 24; i++) if (W.p[i] >= 50) { rainAt = i; break; }
     var summary, advice;
     if (rainAt === h) {
       var stop = h; while (stop < 24 && W.p[stop] >= 50) stop++;
-      summary = 'Rain until ' + App.fmt.hour(new Date(2000, 0, 1, stop));
-      advice = 'Umbrella weather';
+      var wet = W.c[h] === 'snow' ? 'Snow' : 'Rain';
+      summary = wet + ' until ' + App.fmt.hour(new Date(2000, 0, 1, stop));
+      advice = wet === 'Snow' ? 'Boots and gloves' : 'Umbrella weather';
     } else if (rainAt > -1) {
-      summary = 'Rain from ' + App.fmt.hour(new Date(2000, 0, 1, rainAt));
+      var wetLater = W.c[rainAt] === 'snow' ? 'Snow' : 'Rain';
+      summary = wetLater + ' from ' + App.fmt.hour(new Date(2000, 0, 1, rainAt));
       var soccer = App.timedOn(App.now()).filter(function (e) { return /soccer/i.test(e.title) && e.start > App.now(); })[0];
-      advice = soccer ? 'Pack a rain jacket for soccer' : 'Grab a rain jacket';
+      advice = wetLater === 'Snow' ? 'Boots and gloves' : (soccer ? 'Pack a rain jacket for soccer' : 'Grab a rain jacket');
     } else {
-      summary = W.t[h] < 12 ? 'Clear and cool' : 'Dry all day';
-      advice = W.t[h] < 12 ? 'Jacket weather' : 'Light layers';
+      var cond = labels[W.c[h]] || 'Cloudy', t = W.t[h];
+      if (t <= 32) { summary = cond + ' and cold'; advice = 'Winter coat weather'; }
+      else if (t < 50) { summary = cond + ' and cool'; advice = 'Jacket weather'; }
+      else if (t < 70) { summary = cond + ' and mild'; advice = 'Light layers'; }
+      else { summary = cond + ' and warm'; advice = 'T-shirt weather'; }
     }
-    var labels = { sun: 'Sunny', moon: 'Clear', partly: 'Partly cloudy', cloud: 'Overcast', rain: 'Rain' };
     return { temp: W.t[h], cond: W.c[h], label: labels[W.c[h]], hi: W.hi, lo: W.lo, summary: summary, advice: advice, hour: h };
   };
   App.hourly = function (count) {
@@ -170,15 +195,19 @@
   }
   App.go = function (name, opts) {
     opts = opts || {};
+    // A live page must not build a view before its first snapshot.
+    if (!started && document.documentElement.getAttribute('data-homehq-service') === '1') return;
+    var prev = App.current;
     if (!App.views[name]) name = 'home';
-    if (App.current && App.current !== name && App.views[App.current].hide) App.views[App.current].hide();
+    if (prev && prev !== name && App.views[prev].hide) App.views[prev].hide();
     App.$$('.view').forEach(function (v) { v.classList.toggle('is-active', v.dataset.view === name); });
     App.$$('.rail-item').forEach(function (b) { b.classList.toggle('is-active', b.dataset.go === name); });
     App.current = name;
     var view = App.views[name];
     if (!view._built || view._dirty || opts.rerender || (view.minutely && view._min !== minuteKey())) build(name, opts);
-    else if (view.resume) view.resume($('#view-' + name));
+    else if (view.resume) view.resume($('#view-' + name), opts);
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+    App.emit('navigate', { name: name, prev: prev });
   };
   // Build a hidden view and lay it out now (cached by content-visibility; no paint happens).
   function prebuild(name) {
@@ -261,6 +290,84 @@
     return { x: (r.left + r.width / 2 - stage.left) / k, y: (r.top + r.height / 2 - stage.top) / k };
   };
 
+  // ------------------------------------------------------------ swipe
+  // Horizontal drag for touch, mouse and pen. Touch Events drive fingers so a canceled
+  // pointer stream does not lose the swipe; Pointer Events drive mouse and pen. Track
+  // one contact only: an extra finger (or a noisy touch panel) must not cancel the first
+  // finger. Call consumedClick() at the start of the element's click handler so the
+  // click after a drag does not count as a tap.
+  App.swipe = function (el, onSwipe) {
+    var drag = null, swipeClick = false;
+    function start(id, x, y) { drag = { id: id, x: x, y: y, lx: x, ly: y }; }
+    function move(id, x, y) {
+      if (!drag || drag.id !== id) return;
+      drag.lx = x; drag.ly = y;
+    }
+    function finish(cancelled) {
+      var d = drag;
+      drag = null;
+      if (!d) return;
+      var dx = d.lx - d.x, dy = d.ly - d.y;
+      // A browser cancel after a clear horizontal move still counts. A normal lift
+      // needs a longer drag so a tap with a little finger movement is still a tap.
+      var min = cancelled ? 12 : 45;
+      if (Math.abs(dx) < min || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+      swipeClick = true;
+      onSwipe(dx < 0 ? 1 : -1);
+    }
+    function findTouch(list, id) {
+      for (var i = 0; i < list.length; i++) if (list[i].identifier === id) return list[i];
+      return null;
+    }
+    el.addEventListener('touchstart', function (e) {
+      swipeClick = false;
+      if (e.touches.length > 1) return; // an extra finger: keep the first drag
+      var t = e.changedTouches[0];
+      if (t) start(t.identifier, t.clientX, t.clientY);
+    }, { passive: true });
+    el.addEventListener('touchmove', function (e) {
+      if (!drag) return;
+      var t = findTouch(e.touches, drag.id);
+      if (!t) return;
+      move(drag.id, t.clientX, t.clientY);
+      var dx = drag.lx - drag.x, dy = drag.ly - drag.y;
+      if (Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy) && e.cancelable) e.preventDefault();
+    }, { passive: false });
+    function touchEnd(e) {
+      if (!drag) return;
+      if (e.type === 'touchcancel') { finish(true); return; }
+      var t = findTouch(e.changedTouches, drag.id);
+      if (!t) return;
+      move(drag.id, t.clientX, t.clientY);
+      finish(false);
+    }
+    el.addEventListener('touchend', touchEnd, { passive: true });
+    el.addEventListener('touchcancel', touchEnd, { passive: true });
+
+    // Mouse and pen use Pointer Events. Touch is skipped here so a gesture runs once.
+    el.addEventListener('pointerdown', function (e) {
+      if (e.pointerType === 'touch' || e.isPrimary === false) return;
+      swipeClick = false;
+      start(e.pointerId, e.clientX, e.clientY);
+    });
+    el.addEventListener('pointermove', function (e) {
+      if (e.pointerType === 'touch') return;
+      move(e.pointerId, e.clientX, e.clientY);
+    });
+    function pointerEnd(e) {
+      if (e.pointerType === 'touch' || !drag || e.pointerId !== drag.id) return;
+      if (e.type === 'pointerup') move(e.pointerId, e.clientX, e.clientY);
+      finish(e.type === 'pointercancel');
+    }
+    // Listen on window so a mouse drag that ends outside the element still completes.
+    window.addEventListener('pointerup', pointerEnd);
+    window.addEventListener('pointercancel', pointerEnd);
+    return {
+      consumedClick: function () { var s = swipeClick; swipeClick = false; return s; },
+      reset: function () { drag = null; swipeClick = false; }
+    };
+  };
+
   // ------------------------------------------------------------ press-and-hold
   App.hold = function (el, ms, cb) {
     var t = null;
@@ -283,26 +390,41 @@
 
   // ------------------------------------------------------------ modes: day / ambient / night
   App.setMode = function (m) {
+    var prev = App.mode;
     var stage = $('#stage');
     App.mode = m;
     stage.dataset.mode = m;
     App.emit('mode', m);
+    // Waking from the screensaver or night screen is a good time to refresh live data.
+    if ((m === 'day' || m === 'nightdash') && (prev === 'ambient' || prev === 'night' || prev === 'nightdash')) App.emit('wake');
   };
 
   // ------------------------------------------------------------ idle
   App.idle = { home: 60, ambient: 120 };
   var idleSec = 0;
+  function settle(mode) {
+    App.closeSheet();
+    App.go('home');
+    App.setMode(mode);
+  }
   function onIdleTick() {
+    if (!started) return; // Do not let the boot screen drift into ambient mode.
     idleSec++;
     var blocked = $('#takeover').classList.contains('is-open');
+    var night = App.isNight();
+    // On live pages the clock starts and ends the night screen, even when the
+    // photo screensaver is already up. The static demo keeps its manual buttons.
+    if (D.live) {
+      if (night && App.mode === 'ambient') { App.setMode('night'); return; }
+      if (!night && (App.mode === 'night' || App.mode === 'nightdash')) {
+        settle('day');
+        return;
+      }
+    }
     if (App.mode === 'nightdash' && idleSec >= 20) { App.setMode('night'); return; }
     if (App.mode !== 'day' || blocked) return;
     if (idleSec === App.idle.home && App.current !== 'home') { App.closeSheet(); App.go('home'); }
-    if (idleSec >= App.idle.ambient) {
-      App.closeSheet();
-      App.go('home');
-      App.setMode(App.isNight() ? 'night' : 'ambient');
-    }
+    if (idleSec >= App.idle.ambient) settle(night ? 'night' : 'ambient');
   }
   App.resetIdle = function () { idleSec = 0; };
 
@@ -323,6 +445,8 @@
   function tick() {
     var n = App.now();
     App.emit('second', n);
+    var bootClock = document.getElementById('bootClock');
+    if (bootClock) bootClock.textContent = App.fmt.time(n) + ' · ' + App.fmt.day(n) + ' ' + n.getDate();
     if (n.getMinutes() !== lastMin) {
       lastMin = n.getMinutes();
       $('#railClock').innerHTML = '<b>' + App.fmt.time(n, false) + '</b><span>' + App.fmt.ampm(n) + '</span>';
@@ -332,8 +456,25 @@
   }
 
   // ------------------------------------------------------------ boot
+  // A live page waits for its first snapshot (see live.js) before it builds any view.
+  // The static demo has no data service, so it starts at once with the demo data.
+  var started = false;
+  App.boot = function () {
+    if (started) return;
+    started = true;
+    // A live page starts in the clock's current mode; the static demo stays in day.
+    App.setMode(D.live && App.isNight() ? 'night' : 'day');
+    App.resetIdle();
+    App.go(location.hash.slice(1) || 'home');
+    refreshStale(1500);
+    // The prototype drawer is for the static demo only.
+    if (!D.live && document.documentElement.getAttribute('data-homehq-service') !== '1') {
+      setTimeout(function () { App.toast('Tip: press and hold the <b>clock</b> in the sidebar for demo controls', { ms: 6000, icon: 'bolt' }); }, 1200);
+    }
+  };
+
   App.start = function () {
-    App.setTime(15, 18); // demo default: a busy weekday afternoon
+    App.setTime(null); // real clock by default; the static demo drawer can still set a fake time
     fit();
     window.addEventListener('resize', fit);
     // Switch tabs the instant a finger lands (pointerdown), not on release. Keyboard "clicks"
@@ -348,12 +489,10 @@
     });
     document.addEventListener('pointerdown', App.resetIdle, true);
     window.addEventListener('hashchange', function () { App.go(location.hash.slice(1)); });
-    App.go(location.hash.slice(1) || 'home');
     tick();
     setInterval(tick, 1000);
     App.emit('ready');
-    refreshStale(1500);
-    setTimeout(function () { App.toast('Tip: press and hold the <b>clock</b> in the sidebar for demo controls', { ms: 6000, icon: 'bolt' }); }, 1200);
+    if (document.documentElement.getAttribute('data-homehq-service') !== '1') App.boot();
   };
   document.addEventListener('DOMContentLoaded', function () { App.start(); });
 })();

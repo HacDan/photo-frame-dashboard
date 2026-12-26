@@ -1,0 +1,83 @@
+/* Cameras: every configured camera in one pane. */
+.cameras { height: 100%; display: flex; flex-direction: column; gap: 16px; }
+.cameras-head { display: flex; align-items: flex-end; justify-content: space-between; flex: none; }
+.cameras-head h1 { font-size: 58px; line-height: .9; margin-top: 2px; }
+.cameras-count { color: var(--ink-2); }
+.cameras-meta {
+  display: flex; align-items: center; gap: 8px; padding-bottom: 4px;
+  font-size: 14px; font-weight: 700; color: var(--mute);
+}
+.cameras-meta b { color: var(--ink-2); font-weight: 800; }
+.cameras-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--ok); }
+
+.cameras-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+.cameras-body.is-many { align-items: flex-start; overflow-y: auto; }
+.cameras-body.is-bento { align-items: stretch; overflow: hidden; }
+.cameras-grid { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+
+/* Seven or eight cameras with a featured one: one screen, no scrolling. */
+.cameras-grid.is-bento {
+  height: 100%;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1.41fr) minmax(0, 1.41fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.cameras-grid.is-bento .cam-tile { height: 100%; min-height: 0; min-width: 0; aspect-ratio: auto; }
+.cameras-grid.is-bento .cam-tile.is-featured { grid-column: span 8; grid-row: span 2; }
+.cameras-grid.is-bento .cam-tile.is-side { grid-column: span 4; }
+.cameras-grid.is-bento .cam-tile.is-small { grid-column: span 3; }
+/* Eight cameras: five small tiles share the bottom row. */
+.cameras-grid.is-bento.is-eight { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+.cameras-grid.is-bento.is-eight .cam-tile.is-featured { grid-column: span 6; }
+.cameras-grid.is-bento.is-eight .cam-tile.is-small { grid-column: span 2; }
+.cameras-grid.is-bento .cam-tile.is-featured .cam-tile-name {
+  left: 20px; right: 20px; bottom: 18px; font-size: 34px;
+}
+.cameras-grid.is-bento .cam-tile.is-featured .cam-tile-age {
+  top: 16px; right: 16px; padding: 5px 10px; font-size: 13px;
+}
+.cameras-grid.is-bento .cam-tile.is-featured .cam-tile-off svg { width: 56px; height: 56px; }
+.cameras-grid.is-bento .cam-tile.is-small .cam-tile-name {
+  left: 12px; right: 12px; bottom: 10px; font-size: 20px;
+}
+.cameras-grid.is-bento .cam-tile.is-small .cam-tile-age { top: 10px; right: 10px; }
+
+.cam-tile {
+  position: relative; aspect-ratio: 16 / 10;
+  border-radius: 18px; overflow: hidden;
+  background: #1C1C1C; color: #fff; text-align: left;
+}
+.cam-tile:active { transform: scale(.985); }
+.cam-tile img { width: 100%; height: 100%; object-fit: cover; }
+.cam-tile::after {
+  content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  background: linear-gradient(0deg, rgba(0, 0, 0, .72), rgba(0, 0, 0, 0) 55%);
+  pointer-events: none;
+}
+.cam-tile-age {
+  position: absolute; top: 12px; right: 12px; z-index: 1;
+  padding: 4px 8px; border-radius: 6px; background: rgba(0, 0, 0, .5);
+  font-size: 12px; font-weight: 800; letter-spacing: .02em;
+  font-variant-numeric: tabular-nums;
+}
+.cam-tile-name {
+  position: absolute; left: 14px; right: 14px; bottom: 12px; z-index: 1;
+  font-size: 22px; font-weight: 800; font-stretch: 80%; letter-spacing: .02em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cam-tile.is-unavailable { background: #252525; }
+.cam-tile-off {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 1;
+  display: grid; place-items: center; align-content: center; gap: 10px;
+  color: rgba(255, 255, 255, .58);
+}
+.cam-tile-off b { font-size: 13px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
+.cam-tile.is-unavailable img { opacity: .25; filter: grayscale(1); }
+
+.cameras-empty {
+  width: 100%; height: 100%; display: grid; place-items: center; align-content: center;
+  text-align: center; background: var(--paper-2); border-radius: 18px; color: var(--mute);
+}
+.cameras-empty svg { margin: 0 auto 12px; }
+.cameras-empty b { display: block; font-size: 22px; color: var(--ink); }
+.cameras-empty span { display: block; margin-top: 4px; font-size: 15px; }
