@@ -9,7 +9,12 @@ import { applyChores } from './chores-shared.js';
   var D = window.DATA;
   var SERVICE = document.documentElement.getAttribute('data-homehq-service') === '1';
   var REQUEST_MS = 30000;
-  var timer = null;
+  var POLL_MS = 60000;
+  var SLOW_POLL_MS = 300000;
+  var STREAM_STALE_MS = 60000;
+  var STREAM_WATCH_MS = 15000;
+  var pollTimer = null;
+  var pollMs = 0;
   var busy = false;
   var again = false;
   var tried = false;
@@ -21,6 +26,9 @@ import { applyChores } from './chores-shared.js';
   var streamTimer = null;
   var streamIndex = 0;
   var streamWarned = false;
+  var streamPushReady = false;
+  var streamLastChunkAt = 0;
+  var streamWatchTimer = null;
   var STREAM_RETRY = [1000, 2000, 5000, 15000, 60000];
 
   function idList(list, fallback) {
@@ -341,23 +349,66 @@ import { applyChores } from './chores-shared.js';
     if (info && info.name === 'home' && info.prev && info.prev !== 'home') schedule(0);
   });
 
+  // ------------------------------------------------------------ fallback poll
+  // Push revisions arrive on the stream. While the stream is open and the server says
+  // HA push is healthy, the fallback poll can wait; every other case keeps 60 seconds.
+  function pollDelay() {
+    if (App.mode === 'day' && !document.hidden && stream && streamPushReady &&
+        Date.now() - streamLastChunkAt <= STREAM_STALE_MS) return SLOW_POLL_MS;
+    return POLL_MS;
+  }
+
+  function syncPoll() {
+    if (!SERVICE) return;
+    var delay = pollDelay();
+    if (pollTimer && delay === pollMs) return;
+    armPoll();
+  }
+
+  function armPoll() {
+    if (!SERVICE) return;
+    clearTimeout(pollTimer);
+    pollMs = pollDelay();
+    pollTimer = setTimeout(function () {
+      pollTimer = null;
+      schedule(0);
+      armPoll();
+    }, pollMs);
+  }
+
+  function setStreamPushReady(ready) {
+    var next = ready === true;
+    if (next === streamPushReady) return;
+    var was = streamPushReady;
+    streamPushReady = next;
+    syncPoll();
+    // Push dropped while the stream stayed open. Check the snapshot now so the stale
+    // bar is not delayed, then keep the 60-second fallback poll.
+    if (was && !next) schedule(0);
+  }
+
   // ------------------------------------------------------------ live update stream
-  // One-way stream from the server. It only says that a new snapshot is ready. The
-  // existing loader merges notices and keeps the 60-second poll as a fallback.
+  // One-way stream from the server. It announces a new snapshot and whether HA push is
+  // healthy. The loader merges notices and falls back to a slow or fast poll.
   function stopStream() {
     streamGen++;
     if (stream && stream.controller) {
       try { stream.controller.abort(); } catch (e) {}
     }
     stream = null;
+    streamPushReady = false;
+    streamLastChunkAt = 0;
     if (streamTimer) {
       clearTimeout(streamTimer);
       streamTimer = null;
     }
+    syncPoll();
   }
 
   function streamRetry() {
     stream = null;
+    streamLastChunkAt = 0;
+    setStreamPushReady(false);
     if (!SERVICE) return;
     if (!streamWarned) {
       streamWarned = true;
@@ -370,6 +421,17 @@ import { applyChores } from './chores-shared.js';
       streamTimer = null;
       connectStream();
     }, delay);
+  }
+
+  // Server pings arrive every 20 seconds. No bytes for a minute means the stream stalled
+  // even if the connection still looks open, so reconnect and poll fast again.
+  function watchStream() {
+    if (!stream || Date.now() - streamLastChunkAt <= STREAM_STALE_MS) return;
+    var current = stream;
+    if (current.controller) {
+      try { current.controller.abort(); } catch (e) {}
+    }
+    streamRetry();
   }
 
   function noteStreamRevision(revision) {
@@ -426,6 +488,9 @@ import { applyChores } from './chores-shared.js';
       } else schedule(0);
       return;
     }
+    if (name === 'ready' || name === 'status') {
+      if (typeof msg.pushReady === 'boolean') setStreamPushReady(msg.pushReady);
+    }
     if (name === 'ready' || name === 'snapshot') noteStreamRevision(msg && msg.revision);
   }
 
@@ -436,6 +501,7 @@ import { applyChores } from './chores-shared.js';
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var current = { controller: controller };
     stream = current;
+    streamLastChunkAt = Date.now();
     fetch('/api/events', {
       cache: 'no-store',
       headers: App.apiHeaders(),
@@ -453,6 +519,7 @@ import { applyChores } from './chores-shared.js';
         return reader.read().then(function (part) {
           if (part.done) throw new Error('stream closed');
           if (gen !== streamGen || stream !== current) return;
+          streamLastChunkAt = Date.now();
           buffer += decoder.decode(part.value, { stream: true });
           var blocks = buffer.split(/\r?\n\r?\n/);
           buffer = blocks.pop();
@@ -480,9 +547,14 @@ import { applyChores } from './chores-shared.js';
       hideBoot();
     }
     load();
-    clearInterval(timer);
-    timer = setInterval(function () { schedule(0); }, 60000);
+    armPoll();
+    if (SERVICE) {
+      clearInterval(streamWatchTimer);
+      streamWatchTimer = setInterval(watchStream, STREAM_WATCH_MS);
+    }
+    App.on('mode', function () { syncPoll(); });
     document.addEventListener('visibilitychange', function () {
+      syncPoll();
       if (!document.hidden) {
         schedule(0);
         connectStream();
