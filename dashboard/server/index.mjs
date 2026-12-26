@@ -165,6 +165,8 @@ const PUBLIC_HOST = (process.env.HOMEHQ_PUBLIC_HOST || '').trim();
 const CACHE_MS = 30_000;
 const SLOW_TTL_MS = 5 * 60 * 1000;
 const CALENDAR_TTL_MS = 5 * 60 * 1000;
+// Safety resync of the state shadow while push is connected (tests can shorten it).
+const STATE_RESYNC_MS = Math.max(100, Number(process.env.HOMEHQ_STATE_RESYNC_MS) || 10 * 60 * 1000);
 const PUSH_DEBOUNCE_MS = 200;
 const STREAM_HEARTBEAT_MS = 20_000;
 const DOORBELL_FRESH_MS = 30_000;
@@ -265,6 +267,8 @@ const push = {
   timeZone: '',
   shadow: new Map(),
   statesReady: false,
+  stateSyncOk: false,
+  stateSubOk: false,
   lastEventAt: 0,
   lastSyncAt: 0,
   lastConnectedAt: 0,
@@ -285,6 +289,7 @@ let wsSeq = 0;
 let stateSubId = 0;
 let shoppingSubId = 0;
 let calendarRefreshTimer = null;
+let stateResyncRunning = false;
 
 // The frame page posts its own memory use and photo count here (see js/health.js).
 // /api/health returns the last report and the peaks since this service started, so the
@@ -2281,25 +2286,42 @@ function statesArray() {
   return Array.from(push.shadow.values());
 }
 
+// The shadow is only safe for snapshot polls when THIS WebSocket connection has
+// completed its initial state sync and its state_changed subscription succeeded.
+function shadowSnapshotReady() {
+  return push.enabled && push.state === 'connected' && push.stateSyncOk && push.stateSubOk;
+}
+
 function setShadowStates(states, sinceSeq) {
+  let changed = false;
   if (sinceSeq == null) {
-    push.shadow = new Map((states || []).map((s) => [s.entity_id, s]));
+    const next = new Map((states || []).map((s) => [s.entity_id, s]));
+    if (next.size !== push.shadow.size) changed = true;
+    else {
+      for (const [id, state] of next) {
+        if (JSON.stringify(push.shadow.get(id)) !== JSON.stringify(state)) { changed = true; break; }
+      }
+    }
+    push.shadow = next;
   } else {
     const fresh = new Set();
     (states || []).forEach((state) => {
       fresh.add(state.entity_id);
       // Keep a WebSocket event that arrived while the REST fetch was in flight.
       if ((push.entitySeq.get(state.entity_id) || 0) > sinceSeq) return;
+      if (JSON.stringify(push.shadow.get(state.entity_id)) !== JSON.stringify(state)) changed = true;
       push.shadow.set(state.entity_id, state);
     });
     for (const id of Array.from(push.shadow.keys())) {
       if (fresh.has(id)) continue;
       if ((push.entitySeq.get(id) || 0) > sinceSeq) continue;
       push.shadow.delete(id);
+      changed = true;
     }
   }
   push.statesReady = true;
   push.lastSyncAt = Date.now();
+  return changed;
 }
 
 function assembleSnapshot(states, slow, events) {
@@ -2335,8 +2357,7 @@ function assembleSnapshot(states, slow, events) {
   };
 }
 
-async function buildSnapshot() {
-  if (!HA_TOKEN) throw new Error('HA_TOKEN is not set in dashboard/.env');
+async function buildRestSnapshot() {
   const seq = push.eventSeq;
   const [states, slow] = await Promise.all([ha('/api/states'), ensureSlow(false)]);
   setShadowStates(states, seq);
@@ -2347,6 +2368,31 @@ async function buildSnapshot() {
     chores.refreshRead().catch(chores.noteError),
   ]);
   return assembleSnapshot(statesArray(), slow, events);
+}
+
+async function buildShadowSnapshot() {
+  const seq = push.eventSeq;
+  const slow = await ensureSlow(false);
+  const events = await ensureCalendarEvents(buildPeople(statesArray()), slow.timeZone);
+  await Promise.all([
+    shopping.refreshRead().catch(shopping.noteError),
+    chores.refreshRead().catch(chores.noteError),
+  ]);
+  // The connection or subscription can fail while we wait. Use REST in that case
+  // so the snapshot never relies on a shadow that stopped updating.
+  if (!shadowSnapshotReady()) return buildRestSnapshot();
+  if (push.eventSeq !== seq) {
+    // A push event updated the shadow while we waited. Build the event view from
+    // the newer people states before assembling.
+    const fresh = await ensureCalendarEvents(buildPeople(statesArray()), slow.timeZone);
+    return assembleSnapshot(statesArray(), slow, fresh);
+  }
+  return assembleSnapshot(statesArray(), slow, events);
+}
+
+async function buildSnapshot() {
+  if (!HA_TOKEN) throw new Error('HA_TOKEN is not set in dashboard/.env');
+  return shadowSnapshotReady() ? buildShadowSnapshot() : buildRestSnapshot();
 }
 
 async function buildPushSnapshot() {
@@ -2627,6 +2673,7 @@ async function onPushReady(socket) {
     const states = await ha('/api/states');
     if (push.ws !== socket) return;
     setShadowStates(states, seq);
+    push.stateSyncOk = true;
   } catch (error) {
     if (push.ws === socket) {
       push.lastError = 'State sync failed: ' + error.message;
@@ -2639,6 +2686,24 @@ async function onPushReady(socket) {
   shopping.refresh({ force: true }).catch(shopping.noteError);
   chores.refresh({ force: true }).catch(chores.noteError);
   if (cache.data) queuePushRefresh(['sync'], 0);
+}
+
+// A missed WebSocket event (subscription glitch, network stall) would leave the shadow
+// stale forever. Re-read states on a slow cadence and refresh clients if anything moved.
+async function resyncShadowStates() {
+  if (!shadowSnapshotReady() || stateResyncRunning) return;
+  const socket = push.ws;
+  stateResyncRunning = true;
+  try {
+    const seq = push.eventSeq;
+    const states = await ha('/api/states');
+    if (push.ws !== socket || !shadowSnapshotReady()) return;
+    if (setShadowStates(states, seq) && cache.data) queuePushRefresh(['sync'], 0);
+  } catch (error) {
+    if (push.ws === socket) console.warn('[home] State resync: ' + error.message);
+  } finally {
+    stateResyncRunning = false;
+  }
 }
 
 function handleWsMessage(socket, msg) {
@@ -2654,6 +2719,10 @@ function handleWsMessage(socket, msg) {
     push.calendarWsUnsupported = false;
     push.lastConnectedAt = Date.now();
     push.lastError = '';
+    // A new WebSocket must complete its own sync and state subscription first.
+    push.statesReady = false;
+    push.stateSyncOk = false;
+    push.stateSubOk = false;
     stateSubId = nextWsId();
     sendWs(socket, { id: stateSubId, type: 'subscribe_events', event_type: 'state_changed' });
     shoppingSubId = nextWsId();
@@ -2677,7 +2746,10 @@ function handleWsMessage(socket, msg) {
   }
   if (msg.type === 'result') {
     if (msg.id === stateSubId) {
-      if (!msg.success) {
+      if (msg.success) {
+        push.stateSubOk = true;
+      } else {
+        push.stateSubOk = false;
         push.lastError = 'State subscription failed.';
         console.warn('[home] Push state subscription failed: ' + (msg.error && msg.error.message ? msg.error.message : 'unknown error'));
       }
@@ -2776,6 +2848,9 @@ function startPush() {
     calendarCache.liveBySub.clear();
     stateSubId = 0;
     shoppingSubId = 0;
+    push.statesReady = false;
+    push.stateSyncOk = false;
+    push.stateSubOk = false;
     if (!push.enabled) { push.state = 'off'; return; }
     push.state = 'reconnecting';
     schedulePushReconnect();
@@ -2799,6 +2874,11 @@ function startPushTimers() {
     }
   }, 15000);
   if (watchdog.unref) watchdog.unref();
+
+  const stateResync = setInterval(() => {
+    resyncShadowStates();
+  }, STATE_RESYNC_MS);
+  if (stateResync.unref) stateResync.unref();
 
   const calendarTimer = setInterval(() => {
     if (!push.enabled || !HA_TOKEN) return;
