@@ -184,9 +184,10 @@
 
   // ------------------------------------------------------------ router
   App.register = function (name, view) { App.views[name] = view; };
-  // Views are built once and kept laid out (hidden with content-visibility), so switching tabs
-  // only has to paint. A view is rebuilt when its data changed ('data'/'time' events) or, for
-  // time-sensitive views (minutely: true), when the minute has rolled over since it was built.
+  // Views are built on demand and kept laid out (hidden with content-visibility), so a view
+  // you return to without a data change only has to paint. A view is rebuilt when it is opened
+  // after its data changed ('data'/'time' events) or, for time-sensitive views (minutely: true),
+  // when the minute has rolled over since it was built.
   function minuteKey() { return Math.floor(App.now().getTime() / 60000); }
   function build(name, opts) {
     var view = App.views[name];
@@ -209,33 +210,10 @@
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
     App.emit('navigate', { name: name, prev: prev });
   };
-  // Build a hidden view and lay it out now (cached by content-visibility; no paint happens).
-  function prebuild(name) {
-    var el = $('#view-' + name), view = App.views[name];
-    build(name);
-    if (view.hide) view.hide();
-    el.classList.add('is-warming');
-    el.offsetHeight;
-    el.classList.remove('is-warming');
-  }
-  // Pre-build (startup) and re-build (after data changes) hidden views in the background, one per
-  // slot, so navigating to them never pays the rebuild cost.
-  var refreshTimer = null;
-  function refreshStale(delay) {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(function next() {
-      var name = Object.keys(App.views).filter(function (k) {
-        var v = App.views[k];
-        return k !== App.current && (!v._built || v._dirty);
-      })[0];
-      if (!name) return;
-      prebuild(name);
-      refreshTimer = setTimeout(next, 400);
-    }, delay);
-  }
+  // Do not rebuild hidden views in the background: mark them dirty, and App.go builds a view
+  // when it is opened. A data change then costs nothing until someone looks at that tab.
   function markStale() {
     Object.keys(App.views).forEach(function (k) { if (k !== App.current) App.views[k]._dirty = true; });
-    refreshStale(1500);
   }
   App.on('data', markStale);
   App.on('time', markStale);
