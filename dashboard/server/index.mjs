@@ -268,6 +268,8 @@ const SLOW_TTL_MS = 5 * 60 * 1000;
 const CALENDAR_TTL_MS = 5 * 60 * 1000;
 // Safety resync of the state shadow while push is connected (tests can shorten it).
 const STATE_RESYNC_MS = Math.max(100, Number(process.env.HOMEHQ_STATE_RESYNC_MS) || 10 * 60 * 1000);
+// Safety fallback for todo list reads while push keeps them live (tests can shorten it).
+const LIST_PUSH_FALLBACK_MS = Math.max(500, Number(process.env.HOMEHQ_LIST_FALLBACK_MS) || 5 * 60 * 1000);
 const PUSH_DEBOUNCE_MS = 200;
 const STREAM_HEARTBEAT_MS = 20_000;
 const DOORBELL_FRESH_MS = 30_000;
@@ -370,6 +372,7 @@ const push = {
   statesReady: false,
   stateSyncOk: false,
   stateSubOk: false,
+  shoppingSubOk: false,
   lastEventAt: 0,
   lastSyncAt: 0,
   lastConnectedAt: 0,
@@ -2486,6 +2489,25 @@ function shadowSnapshotReady() {
   return push.enabled && push.state === 'connected' && push.stateSyncOk && push.stateSubOk;
 }
 
+// While push keeps a list current, poll Home Assistant only as a slow safety net.
+// Without a healthy matching subscription (or with push off), use the short default.
+function shoppingReadThrottle() {
+  return push.enabled && push.state === 'connected' && push.stateSyncOk && push.shoppingSubOk
+    ? LIST_PUSH_FALLBACK_MS : undefined;
+}
+
+function choresReadThrottle() {
+  return push.enabled && push.state === 'connected' && push.stateSyncOk && push.stateSubOk
+    ? LIST_PUSH_FALLBACK_MS : undefined;
+}
+
+function refreshListReads() {
+  return Promise.all([
+    shopping.refreshRead({ throttleMs: shoppingReadThrottle() }).catch(shopping.noteError),
+    chores.refreshRead({ throttleMs: choresReadThrottle() }).catch(chores.noteError),
+  ]);
+}
+
 function setShadowStates(states, sinceSeq) {
   let changed = false;
   if (sinceSeq == null) {
@@ -2557,10 +2579,7 @@ async function buildRestSnapshot() {
   setShadowStates(states, seq);
   const current = statesArray();
   const events = await ensureCalendarEvents(buildPeople(current), slow.timeZone);
-  await Promise.all([
-    shopping.refreshRead().catch(shopping.noteError),
-    chores.refreshRead().catch(chores.noteError),
-  ]);
+  await refreshListReads();
   return assembleSnapshot(statesArray(), slow, events);
 }
 
@@ -2568,10 +2587,7 @@ async function buildShadowSnapshot() {
   const seq = push.eventSeq;
   const slow = await ensureSlow(false);
   const events = await ensureCalendarEvents(buildPeople(statesArray()), slow.timeZone);
-  await Promise.all([
-    shopping.refreshRead().catch(shopping.noteError),
-    chores.refreshRead().catch(chores.noteError),
-  ]);
+  await refreshListReads();
   // The connection or subscription can fail while we wait. Use REST in that case
   // so the snapshot never relies on a shadow that stopped updating.
   if (!shadowSnapshotReady()) return buildRestSnapshot();
@@ -2590,6 +2606,9 @@ async function buildSnapshot() {
 }
 
 async function buildPushSnapshot() {
+  // Slow safety-net read if a push update has not refreshed the lists for a while.
+  // Do not await it here: a slow todo endpoint must not hold the snapshot broadcast.
+  refreshListReads();
   const states = statesArray();
   let slow = slowCache.data;
   if (!slow) slow = await ensureSlow(false);
@@ -2917,6 +2936,7 @@ function handleWsMessage(socket, msg) {
     push.statesReady = false;
     push.stateSyncOk = false;
     push.stateSubOk = false;
+    push.shoppingSubOk = false;
     stateSubId = nextWsId();
     sendWs(socket, { id: stateSubId, type: 'subscribe_events', event_type: 'state_changed' });
     shoppingSubId = nextWsId();
@@ -2950,7 +2970,10 @@ function handleWsMessage(socket, msg) {
       return;
     }
     if (msg.id === shoppingSubId) {
-      if (!msg.success) {
+      if (msg.success) {
+        push.shoppingSubOk = true;
+      } else {
+        push.shoppingSubOk = false;
         console.warn('[home] Shopping list push unavailable: ' +
           (msg.error && msg.error.message ? msg.error.message : 'unknown error') + '. Using polling.');
       }
@@ -3045,6 +3068,7 @@ function startPush() {
     push.statesReady = false;
     push.stateSyncOk = false;
     push.stateSubOk = false;
+    push.shoppingSubOk = false;
     if (!push.enabled) { push.state = 'off'; return; }
     push.state = 'reconnecting';
     schedulePushReconnect();
@@ -3680,7 +3704,7 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/shopping') {
     if (readOnly) {
       try {
-        await shopping.refreshRead();
+        await shopping.refreshRead({ throttleMs: shoppingReadThrottle() });
         json(res, 200, shopping.view());
       } catch (error) {
         shopping.noteError(error);
@@ -3703,7 +3727,7 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/chores') {
     if (readOnly) {
       try {
-        await chores.refreshRead();
+        await chores.refreshRead({ throttleMs: choresReadThrottle() });
         json(res, 200, chores.view());
       } catch (error) {
         chores.noteError(error);
