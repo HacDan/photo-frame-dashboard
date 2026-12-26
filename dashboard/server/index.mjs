@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { createReadStream, existsSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -28,14 +28,77 @@ await mkdir(PHOTO_CACHE_DIR, { recursive: true }).catch((error) => {
 // The frame screen is 1280x800. Shrink every live picture that is larger, and keep the
 // result in the temp cache so each picture is converted only once. ImageMagick's `convert` reads
 // the source on stdin and writes JPEG on stdout; `1280x800>` shrinks but never enlarges.
-async function shrinkPhoto(body, name, size) {
-  const file = join(PHOTO_CACHE_DIR, name + '-' + size.w + 'x' + size.h + '.jpg');
+function photoCacheFile(name, size) {
+  return join(PHOTO_CACHE_DIR, name + '-' + size.w + 'x' + size.h + '.jpg');
+}
+
+// Serve a converted picture without asking its source again. A slow or offline photo
+// source must not delay or hide a picture that is already in the cache.
+async function readCachedPhoto(name, size) {
   try {
-    return { type: 'image/jpeg', body: await readFile(file) };
+    const body = await readFile(photoCacheFile(name, size));
+    if (body.length) return { type: 'image/jpeg', body };
   } catch {}
+  return null;
+}
+
+let cacheWriteSeq = 0;
+
+// Read the width and height from a JPEG header. Returns null for any other format.
+function jpegSize(body) {
+  if (!body || body.length < 4 || body[0] !== 0xff || body[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 1 < body.length) {
+    if (body[i] !== 0xff) { i++; continue; }
+    let marker = body[i + 1];
+    while (marker === 0xff && i + 2 < body.length) { i++; marker = body[i + 1]; }
+    i += 2;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0xda || i + 1 >= body.length) break;
+    const len = body.readUInt16BE(i);
+    if (len < 2) break;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      if (i + 6 >= body.length) break;
+      const height = body.readUInt16BE(i + 3);
+      const width = body.readUInt16BE(i + 5);
+      return width && height ? { w: width, h: height } : null;
+    }
+    i += len;
+  }
+  return null;
+}
+
+// A JPEG size hint lets the decoder scale down first, so a large camera or phone
+// picture needs less work. Only set it when a half-size decode still covers the target:
+// a smaller hint cannot help, and some ImageMagick builds enlarge a small picture to
+// meet it. Pass maxH = 0 when the resize only limits the width.
+function jpegHint(body, maxW, maxH) {
+  const dim = jpegSize(body);
+  if (!dim || (maxH ? (dim.w <= maxW * 2 && dim.h <= maxH * 2) : dim.w <= maxW * 2)) return [];
+  return ['-define', 'jpeg:size=' + maxW + 'x'];
+}
+
+// Write through a temp file, so a crash or two requests for the same picture cannot
+// leave a half-written file in the cache.
+async function writeCachedPhoto(file, body) {
+  const tmp = file + '.' + process.pid + '.' + (++cacheWriteSeq) + '.tmp';
+  try {
+    await writeFile(tmp, body);
+    await rename(tmp, file);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    console.warn('[home] Photo cache write: ' + error.message);
+  }
+}
+
+async function shrinkPhoto(body, name, size) {
+  const cached = await readCachedPhoto(name, size);
+  if (cached) return cached;
+  const file = photoCacheFile(name, size);
   const out = await new Promise((resolve, reject) => {
-    const child = spawn('convert', ['-', '-resize', size.w + 'x' + size.h + '>', '-strip',
-      '-quality', '84', 'jpg:-'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('convert', [...jpegHint(body, size.w, size.h), '-', '-resize',
+      size.w + 'x' + size.h + '>', '-strip', '-quality', '84', 'jpg:-'], { stdio: ['pipe', 'pipe', 'pipe'] });
     const chunks = [];
     const errors = [];
     child.stdout.on('data', (chunk) => chunks.push(chunk));
@@ -49,9 +112,7 @@ async function shrinkPhoto(body, name, size) {
   await mkdir(PHOTO_CACHE_DIR, { recursive: true }).catch((error) => {
     console.warn('[home] Photo cache dir: ' + error.message);
   });
-  await writeFile(file, out).catch((error) => {
-    console.warn('[home] Photo cache write: ' + error.message);
-  });
+  await writeCachedPhoto(file, out);
   return { type: 'image/jpeg', body: out };
 }
 
@@ -68,7 +129,7 @@ async function shrinkOrOriginal(body, type, name, size) {
 // Camera snapshots change every few seconds, so resize them without the photo cache.
 async function resizeCamera(body, width) {
   const out = await new Promise((resolve, reject) => {
-    const child = spawn('convert', ['-', '-resize', width + 'x>', '-strip', '-quality', '82', 'jpg:-'],
+    const child = spawn('convert', [...jpegHint(body, width, 0), '-', '-resize', width + 'x>', '-strip', '-quality', '82', 'jpg:-'],
       { stdio: ['pipe', 'pipe', 'pipe'] });
     const chunks = [];
     const errors = [];
@@ -1758,6 +1819,8 @@ const PHOTO_PARTIAL_TTL = 10 * 60 * 1000;
 const PHOTO_FETCH_MS = 8000;
 // Do not ask a failed source again on every 30-second snapshot.
 const PHOTO_RETRY_MS = 5 * 60 * 1000;
+// A cached picture is better than a broken one while the photo sources are slow to answer.
+const PHOTO_META_WAIT_MS = 1500;
 const photoCache = { at: 0, retryAt: 0, data: [], images: new Map() };
 
 function stripHtml(text) {
@@ -1861,10 +1924,63 @@ async function pressPhotos() {
   return photos;
 }
 
+// The picture sources are the only way to learn today's picture URL. After a restart
+// with the internet down, a page left open can still ask for a picture that is already
+// converted; serve the newest cached file for that source instead of returning an error.
+async function newestCachedPhoto(id, size) {
+  const prefix = 'press-' + id + '-';
+  const suffix = '-' + size.w + 'x' + size.h + '.jpg';
+  try {
+    let newest = null;
+    for (const name of await readdir(PHOTO_CACHE_DIR)) {
+      if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue;
+      let info;
+      try { info = await stat(join(PHOTO_CACHE_DIR, name)); } catch { continue; }
+      if (!info.isFile() || !info.size) continue;
+      if (!newest || info.mtimeMs > newest.mtimeMs) newest = { name, mtimeMs: info.mtimeMs };
+    }
+    if (!newest) return null;
+    const body = await readFile(join(PHOTO_CACHE_DIR, newest.name));
+    if (body.length) return { type: 'image/jpeg', body };
+  } catch {}
+  return null;
+}
+
 async function photoImage(id, small) {
-  await pressPhotos();
-  const url = photoCache.images.get(id);
+  const size = small ? PHOTO_SMALL : PHOTO_BIG;
+  // Known URL: serve its converted file now; the next snapshot refreshes the metadata.
+  const known = photoCache.images.get(id);
+  if (known) {
+    const name = 'press-' + id + '-' + createHash('sha1').update(known).digest('hex').slice(0, 12);
+    const cached = await readCachedPhoto(name, size);
+    if (cached) return cached;
+  }
+  // Ask the sources for today's picture, but do not hold the image behind a slow or
+  // dropped internet when a converted file is already on disk.
+  const loading = pressPhotos();
+  let url = photoCache.images.get(id);
+  if (!url) {
+    let timer = null;
+    const waited = await Promise.race([
+      loading.then(() => 'done'),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('wait'), PHOTO_META_WAIT_MS);
+        if (timer.unref) timer.unref();
+      }),
+    ]);
+    clearTimeout(timer);
+    url = photoCache.images.get(id);
+    if (!url) {
+      const cached = await newestCachedPhoto(id, size);
+      if (cached) return cached;
+      if (waited === 'wait') await loading;
+      url = photoCache.images.get(id);
+    }
+  }
   if (!url) throw new Error('No picture for ' + id);
+  const name = 'press-' + id + '-' + createHash('sha1').update(url).digest('hex').slice(0, 12);
+  const cached = await readCachedPhoto(name, size);
+  if (cached) return cached;
   const res = await fetch(url, {
     headers: { 'User-Agent': 'HomeHQ/1.0 (home dashboard)' },
     signal: AbortSignal.timeout(FETCH_MS),
@@ -1872,8 +1988,7 @@ async function photoImage(id, small) {
   if (!res.ok) throw new Error(url + ' answered ' + res.status);
   const type = res.headers.get('content-type') || '';
   if (!type.startsWith('image/')) throw new Error('That is not an image');
-  const name = 'press-' + id + '-' + createHash('sha1').update(url).digest('hex').slice(0, 12);
-  return shrinkOrOriginal(Buffer.from(await res.arrayBuffer()), type, name, small ? PHOTO_SMALL : PHOTO_BIG);
+  return shrinkOrOriginal(Buffer.from(await res.arrayBuffer()), type, name, size);
 }
 
 // ---------------------------------------------------------------- family photos (Immich)
@@ -1948,6 +2063,10 @@ async function immichPhotos() {
 
 async function immichImage(id, small, version) {
   if (!IMMICH_URL || !IMMICH_KEY) throw new Error('Immich is not set up');
+  const size = small ? PHOTO_SMALL : PHOTO_BIG;
+  const name = 'immich-' + id + '-' + createHash('sha1').update(String(version)).digest('hex').slice(0, 12);
+  const cached = await readCachedPhoto(name, size);
+  if (cached) return cached;
   const res = await fetch(IMMICH_URL + '/api/assets/' + encodeURIComponent(id) +
     '/thumbnail?size=preview', {
     headers: { 'x-api-key': IMMICH_KEY },
@@ -1956,8 +2075,7 @@ async function immichImage(id, small, version) {
   if (!res.ok) throw new Error('Immich answered ' + res.status);
   const type = res.headers.get('content-type') || '';
   if (!type.startsWith('image/')) throw new Error('That is not an image');
-  const name = 'immich-' + id + '-' + createHash('sha1').update(String(version)).digest('hex').slice(0, 12);
-  return shrinkOrOriginal(Buffer.from(await res.arrayBuffer()), type, name, small ? PHOTO_SMALL : PHOTO_BIG);
+  return shrinkOrOriginal(Buffer.from(await res.arrayBuffer()), type, name, size);
 }
 
 // ---------------------------------------------------------------- Pi-hole
