@@ -401,9 +401,7 @@
   // left it: this is a wall panel, so the state someone walks up to has to be predictable.
   // V outlives a visit, and both the date and the mode have to be put back on every entry --
   // V.date used to be set only when null, and V.mode never at all, so the frame opened on
-  // whatever date and mode the last tap had wandered off to. It also looked intermittent:
-  // views are pre-built at startup (see app.js refreshStale), which pinned V.date to the
-  // dayStart at boot, so after a day of uptime the calendar opened on "Yesterday".
+  // whatever date and mode the last tap had wandered off to.
   function enter() {
     V.mode = 'day';
     V.date = App.dayStart(App.now());
