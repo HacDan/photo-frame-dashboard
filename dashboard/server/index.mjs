@@ -397,6 +397,7 @@ let calendarNeedsRefresh = false;
 let shoppingNeedsRefresh = false;
 let choresNeedsRefresh = false;
 let stateResyncRunning = false;
+let lastPushStatus = '';
 
 // The frame page posts its own memory use and photo count here (see js/health.js).
 // /api/health returns the last report and the peaks since this service started, so the
@@ -2758,6 +2759,21 @@ function sendStreamEvent(name, payload) {
   });
 }
 
+function pushStreamStatus() {
+  return { push: push.state, pushReady: shadowSnapshotReady() };
+}
+
+// Tell open streams when Home Assistant push becomes healthy or fails, so the frame
+// can slow its fallback poll only while push updates are flowing.
+function sendPushStatus() {
+  const status = pushStreamStatus();
+  const key = status.push + '|' + status.pushReady;
+  if (key === lastPushStatus) return;
+  lastPushStatus = key;
+  if (!push.clients.size) return;
+  sendStreamEvent('status', status);
+}
+
 function broadcastSnapshot(changed, snapshotData) {
   sendStreamEvent('snapshot', {
     revision: snapshotData.revision,
@@ -2965,6 +2981,7 @@ async function onPushReady(socket) {
     }
   }
   if (push.ws !== socket) return;
+  sendPushStatus();
   await subscribeCalendars(socket);
   if (push.ws !== socket) return;
   if (push.clients.size) {
@@ -3038,6 +3055,7 @@ function handleWsMessage(socket, msg) {
     sendWs(socket, { id: stateSubId, type: 'subscribe_events', event_type: 'state_changed' });
     shoppingSubId = nextWsId();
     sendWs(socket, { id: shoppingSubId, type: 'subscribe_events', event_type: 'shopping_list_updated' });
+    sendPushStatus();
     onPushReady(socket).catch((error) => console.warn('[home] Push ready: ' + error.message));
     return;
   }
@@ -3057,13 +3075,12 @@ function handleWsMessage(socket, msg) {
   }
   if (msg.type === 'result') {
     if (msg.id === stateSubId) {
-      if (msg.success) {
-        push.stateSubOk = true;
-      } else {
-        push.stateSubOk = false;
+      if (!msg.success) {
         push.lastError = 'State subscription failed.';
         console.warn('[home] Push state subscription failed: ' + (msg.error && msg.error.message ? msg.error.message : 'unknown error'));
       }
+      push.stateSubOk = !!msg.success;
+      sendPushStatus();
       return;
     }
     if (msg.id === shoppingSubId) {
@@ -3106,13 +3123,14 @@ function handleWsMessage(socket, msg) {
 }
 
 function schedulePushReconnect() {
-  if (!push.enabled) { push.state = 'off'; return; }
+  if (!push.enabled) { push.state = 'off'; sendPushStatus(); return; }
   if (push.reconnectTimer) clearTimeout(push.reconnectTimer);
   const delays = [1000, 2000, 5000, 15000, 60000];
   const index = push.authFailed ? delays.length - 1 : Math.min(push.reconnectIndex, delays.length - 1);
   const delay = delays[index];
   if (!push.authFailed) push.reconnectIndex = Math.min(push.reconnectIndex + 1, delays.length - 1);
   push.state = 'reconnecting';
+  sendPushStatus();
   push.reconnectTimer = setTimeout(() => {
     push.reconnectTimer = null;
     startPush();
@@ -3121,9 +3139,10 @@ function schedulePushReconnect() {
 }
 
 function startPush() {
-  if (!push.enabled) { push.state = 'off'; return; }
+  if (!push.enabled) { push.state = 'off'; sendPushStatus(); return; }
   if (push.ws) return;
   push.state = push.reconnectIndex > 0 ? 'reconnecting' : 'connecting';
+  sendPushStatus();
   let socket;
   try {
     socket = new WebSocket(HA_WS_URL);
@@ -3166,8 +3185,9 @@ function startPush() {
     push.stateSyncOk = false;
     push.stateSubOk = false;
     push.shoppingSubOk = false;
-    if (!push.enabled) { push.state = 'off'; return; }
+    if (!push.enabled) { push.state = 'off'; sendPushStatus(); return; }
     push.state = 'reconnecting';
+    sendPushStatus();
     schedulePushReconnect();
   });
 }
@@ -3568,6 +3588,7 @@ const server = createServer(async (req, res) => {
       revision: cache.data ? cache.data.revision : 0,
       updated: cache.data ? cache.data.updated : null,
       push: push.state,
+      pushReady: shadowSnapshotReady(),
     }) + '\n\n');
     const wasIdle = push.clients.size === 0;
     push.clients.add(res);
