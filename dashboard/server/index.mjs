@@ -265,6 +265,9 @@ const HOST = process.env.HOMEHQ_HOST || '127.0.0.1';
 const PUBLIC_HOST = (process.env.HOMEHQ_PUBLIC_HOST || '').trim();
 const CACHE_MS = 30_000;
 const SLOW_TTL_MS = 5 * 60 * 1000;
+// Forecasts refresh every 15 minutes; time zone, areas and music services rarely change.
+const FORECAST_TTL_MS = 15 * 60 * 1000;
+const SLOW_LONG_TTL_MS = 6 * 60 * 60 * 1000;
 const CALENDAR_TTL_MS = 5 * 60 * 1000;
 const PUSH_DEBOUNCE_MS = 200;
 const STREAM_HEARTBEAT_MS = 20_000;
@@ -336,8 +339,14 @@ function invalidateCache() {
 }
 
 // Slow data changes rarely (time zone, services, areas, forecasts, photos). Keep it
-// separate from the in-memory Home Assistant states so push updates stay fast.
-const slowCache = { data: null, at: 0, loading: null };
+// separate from the in-memory Home Assistant states so push updates stay fast. `at` is
+// the last 5-minute check; fetchedAt holds each field's own refresh time.
+const slowCache = {
+  data: null,
+  at: 0,
+  loading: null,
+  fetchedAt: { config: 0, services: 0, forecast: 0, areas: 0 },
+};
 
 // Calendar events are updated by WebSocket subscriptions and refreshed by REST every
 // five minutes as a backup for integrations that do not announce outside edits.
@@ -909,16 +918,24 @@ async function buildEvents(calendars, people, timeZone) {
 }
 
 async function forecast(entityId, type) {
+  const body = JSON.stringify({ entity_id: entityId, type });
+  const response = await ha('/api/services/weather/get_forecasts?return_response', { method: 'POST', body });
+  const service = response && response.service_response;
+  if (!service) return [];
+  const entry = service[entityId] || service[Object.keys(service)[0]];
+  return entry && Array.isArray(entry.forecast) ? entry.forecast : [];
+}
+
+async function fetchForecasts(weatherId) {
   try {
-    const body = JSON.stringify({ entity_id: entityId, type });
-    const response = await ha('/api/services/weather/get_forecasts?return_response', { method: 'POST', body });
-    const service = response && response.service_response;
-    if (!service) return [];
-    const entry = service[entityId] || service[Object.keys(service)[0]];
-    return entry && Array.isArray(entry.forecast) ? entry.forecast : [];
+    const [hourly, daily] = await Promise.all([
+      forecast(weatherId, 'hourly'),
+      forecast(weatherId, 'daily'),
+    ]);
+    return { hourly, daily };
   } catch (error) {
     console.warn('[home] Weather forecast unavailable: ' + error.message);
-    return [];
+    return null;
   }
 }
 
@@ -986,11 +1003,11 @@ async function fetchAreas() {
   try {
     const rendered = await ha('/api/template', { method: 'POST', body: JSON.stringify({ template: AREA_TEMPLATE }) });
     const list = typeof rendered === 'string' ? JSON.parse(rendered) : rendered;
-    if (!Array.isArray(list)) return new Map();
+    if (!Array.isArray(list)) throw new Error('The areas template returned no list');
     return new Map(list.map((item) => [item.id, item.area || 'Other']));
   } catch (error) {
     console.warn('[home] Areas unavailable: ' + error.message);
-    return new Map();
+    return null;
   }
 }
 
@@ -2398,39 +2415,147 @@ function scheduleCalendarRefresh() {
   if (calendarRefreshTimer.unref) calendarRefreshTimer.unref();
 }
 
-async function loadSlowData() {
+// Photo metadata comes from NASA, Wikipedia and Immich. A slow or down photo host
+// must not hold the snapshot, so it refreshes in the background; the snapshot serves
+// the last good pictures and updates when new ones arrive.
+const photoRefresh = { loading: null };
+
+function currentPhotos() {
+  return photoCache.data.concat(immichCache.data);
+}
+
+function samePhotos(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((photo, i) => {
+    const other = b[i];
+    return photo && other && photo.src === other.src && photo.title === other.title && photo.date === other.date;
+  });
+}
+
+// Copy new pictures onto the slow data and cached snapshot so a cache hit and
+// /api/health show them at once, bump the snapshot revision, and tell live streams.
+function publishPhotos() {
+  if (!slowCache.data) return false;
+  const photos = currentPhotos();
+  if (!samePhotos(slowCache.data.photos, photos)) slowCache.data.photos = photos;
+  if (!cache.data || samePhotos(cache.data.photos, photos)) return false;
+  cache.data.photos = photos;
+  cache.at = Date.now();
+  stampSnapshot(cache.data);
+  broadcastSnapshot(['photos'], cache.data);
+  return true;
+}
+
+function schedulePhotoRefresh() {
+  if (photoRefresh.loading) return photoRefresh.loading;
+  let p;
+  p = Promise.all([pressPhotos(), immichPhotos()]).then(() => {
+    publishPhotos();
+  }).catch((error) => {
+    console.warn('[home] Photo refresh: ' + error.message);
+  }).finally(() => {
+    if (photoRefresh.loading === p) photoRefresh.loading = null;
+  });
+  photoRefresh.loading = p;
+  return p;
+}
+
+// A photo refresh can finish while a snapshot is being built. Apply the completed
+// photo list to the fresh snapshot before it is returned or broadcast. This reads
+// slowCache.data, not the live caches, so a half-finished refresh is never published.
+function syncCachedPhotos(snapshotData, announce) {
+  if (!slowCache.data) return false;
+  const photos = slowCache.data.photos;
+  if (!snapshotData || samePhotos(snapshotData.photos, photos)) return false;
+  snapshotData.photos = photos;
+  stampSnapshot(snapshotData);
+  cache.at = Date.now();
+  if (announce) broadcastSnapshot(['photos'], snapshotData);
+  return true;
+}
+
+// Fetch only the slow fields whose own TTL has expired. A failed field keeps its last
+// good value and is retried on the next 5-minute check. The music button uses the
+// service list to tell Spotcast from the Spotify integration, so it stays exact.
+async function loadSlowData(force) {
   const weatherId = family.weather_entity || 'weather.home';
   const old = slowCache.data;
-  const [config, services, photos, familyPhotos, hourly, daily, areas] = await Promise.all([
-    ha('/api/config'),
-    // The music button uses a service list to tell Spotcast from the Spotify integration.
-    ha('/api/services').catch((error) => {
-      console.warn('[home] Music services: ' + error.message);
-      return old ? old.services : [];
-    }),
-    pressPhotos(),
-    immichPhotos(),
-    forecast(weatherId, 'hourly'),
-    forecast(weatherId, 'daily'),
-    fetchAreas(),
+  const fetchedAt = slowCache.fetchedAt;
+  const now = Date.now();
+  const all = force || !old;
+  const due = (at, ttl) => all || now - at >= ttl;
+  const want = {
+    config: due(fetchedAt.config, SLOW_LONG_TTL_MS),
+    services: due(fetchedAt.services, SLOW_LONG_TTL_MS),
+    forecast: due(fetchedAt.forecast, FORECAST_TTL_MS),
+    areas: due(fetchedAt.areas, SLOW_LONG_TTL_MS),
+  };
+  if (!want.config && !want.services && !want.forecast && !want.areas) return { refreshed: false, data: old };
+
+  const [config, services, forecasts, areas] = await Promise.all([
+    want.config
+      ? ha('/api/config').then((value) => {
+        fetchedAt.config = Date.now();
+        return (value && value.time_zone) || 'America/New_York';
+      }).catch((error) => {
+        console.warn('[home] Slow data config: ' + error.message + '; keeping the last time zone.');
+        return undefined;
+      })
+      : undefined,
+    want.services
+      ? ha('/api/services').then((value) => {
+        fetchedAt.services = Date.now();
+        return Array.isArray(value) ? value : [];
+      }).catch((error) => {
+        console.warn('[home] Music services: ' + error.message);
+        return undefined;
+      })
+      : undefined,
+    want.forecast
+      ? fetchForecasts(weatherId).then((value) => {
+        if (value) fetchedAt.forecast = Date.now();
+        return value;
+      })
+      : undefined,
+    want.areas
+      ? fetchAreas().then((value) => {
+        if (value) fetchedAt.areas = Date.now();
+        return value;
+      })
+      : undefined,
   ]);
-  const timeZone = (config && config.time_zone) || 'America/New_York';
+
+  const timeZone = config !== undefined ? config : (old ? old.timeZone : 'America/New_York');
   push.timeZone = timeZone;
-  return { timeZone, services, photos: photos.concat(familyPhotos), hourly, daily, areas };
+  const fallbackForecasts = { hourly: old ? old.hourly : [], daily: old ? old.daily : [] };
+  return {
+    refreshed: true,
+    data: {
+      timeZone,
+      services: services !== undefined ? services : (old ? old.services : []),
+      photos: currentPhotos(),
+      hourly: (forecasts || fallbackForecasts).hourly,
+      daily: (forecasts || fallbackForecasts).daily,
+      areas: areas || (old ? old.areas : new Map()),
+    },
+  };
 }
 
 function ensureSlow(force) {
   if (!force && slowCache.data && Date.now() - slowCache.at < SLOW_TTL_MS) return Promise.resolve(slowCache.data);
   if (slowCache.loading) return slowCache.loading;
   let p;
-  p = loadSlowData().then((data) => {
-    slowCache.data = data;
+  p = loadSlowData(force).then((result) => {
+    if (result.refreshed) slowCache.data = result.data;
     slowCache.at = Date.now();
-    return data;
+    schedulePhotoRefresh();
+    return slowCache.data;
   }).catch((error) => {
     if (slowCache.data) {
       console.warn('[home] Slow data refresh: ' + error.message + '; keeping the last values.');
       slowCache.at = Date.now();
+      schedulePhotoRefresh();
       return slowCache.data;
     }
     throw error;
@@ -2535,6 +2660,7 @@ async function snapshot() {
     if (gen !== cache.gen) continue;
     cache.data = stampSnapshot(data);
     cache.at = Date.now();
+    syncCachedPhotos(cache.data, true);
     return cache.data;
   }
   return stampSnapshot(data);
@@ -2670,6 +2796,7 @@ async function runPushRefresh() {
     cache.data = stampSnapshot(data);
     cache.at = Date.now();
     cache.gen++;
+    syncCachedPhotos(cache.data, false);
     broadcastSnapshot(changed, cache.data);
   } catch (error) {
     console.warn('[home] Push snapshot: ' + error.message);
