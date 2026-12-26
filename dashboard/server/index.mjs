@@ -2413,7 +2413,8 @@ async function buildSnapshot() {
 
 async function buildPushSnapshot() {
   // Slow safety-net read if a push update has not refreshed the lists for a while.
-  await refreshListReads();
+  // Do not await it here: a slow todo endpoint must not hold the snapshot broadcast.
+  refreshListReads();
   const states = statesArray();
   let slow = slowCache.data;
   if (!slow) slow = await ensureSlow(false);
