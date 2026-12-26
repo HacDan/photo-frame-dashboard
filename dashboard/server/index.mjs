@@ -393,6 +393,9 @@ let wsSeq = 0;
 let stateSubId = 0;
 let shoppingSubId = 0;
 let calendarRefreshTimer = null;
+let calendarNeedsRefresh = false;
+let shoppingNeedsRefresh = false;
+let choresNeedsRefresh = false;
 let stateResyncRunning = false;
 
 // The frame page posts its own memory use and photo count here (see js/health.js).
@@ -531,6 +534,12 @@ const chores = await createChores({
 
 function onHaShoppingEvent() {
   push.lastEventAt = Date.now();
+  if (!push.clients.size) {
+    // Keep the cached view for /api/health, but make the next request rebuild it.
+    shoppingNeedsRefresh = true;
+    if (cache.data) cache.at = 0;
+    return;
+  }
   shopping.queueRefresh();
 }
 
@@ -2412,7 +2421,21 @@ function applyCalendarSubscription(entityId, rawEvents) {
   queuePushRefresh(['events']);
 }
 
+function ensureCalendarRange() {
+  if (!push.enabled || !HA_TOKEN) return;
+  if (!calendarConfig().length) return;
+  const range = calendarRange(currentTimeZone());
+  if (calendarCache.rangeStart && calendarCache.rangeStart !== range.key && push.ws && push.state === 'connected') {
+    resubscribeCalendars();
+  }
+}
+
 async function refreshCalendarsREST() {
+  // Background calendar refreshes only run while a screen is listening.
+  if (!push.clients.size) {
+    calendarNeedsRefresh = true;
+    return;
+  }
   const calendars = calendarConfig();
   if (!calendars.length || !HA_TOKEN) return;
   const timeZone = currentTimeZone();
@@ -2428,6 +2451,10 @@ async function refreshCalendarsREST() {
 
 function scheduleCalendarRefresh() {
   if (!push.enabled) return;
+  if (!push.clients.size) {
+    calendarNeedsRefresh = true;
+    return;
+  }
   if (calendarRefreshTimer) clearTimeout(calendarRefreshTimer);
   calendarRefreshTimer = setTimeout(() => {
     calendarRefreshTimer = null;
@@ -2501,10 +2528,28 @@ function choresReadThrottle() {
     ? LIST_PUSH_FALLBACK_MS : undefined;
 }
 
+// Read one list: force it when events were skipped while no screen was connected,
+// otherwise use the push-aware throttle.
+function readShoppingList() {
+  if (shoppingNeedsRefresh) {
+    shoppingNeedsRefresh = false;
+    return shopping.refresh({ force: true });
+  }
+  return shopping.refreshRead({ throttleMs: shoppingReadThrottle() });
+}
+
+function readChoresList() {
+  if (choresNeedsRefresh) {
+    choresNeedsRefresh = false;
+    return chores.refresh({ force: true });
+  }
+  return chores.refreshRead({ throttleMs: choresReadThrottle() });
+}
+
 function refreshListReads() {
   return Promise.all([
-    shopping.refreshRead({ throttleMs: shoppingReadThrottle() }).catch(shopping.noteError),
-    chores.refreshRead({ throttleMs: choresReadThrottle() }).catch(chores.noteError),
+    readShoppingList().catch(shopping.noteError),
+    readChoresList().catch(chores.noteError),
   ]);
 }
 
@@ -2677,8 +2722,24 @@ function watchedSections(entityId) {
   return sections;
 }
 
+function clearIdlePushWork() {
+  push.changed.clear();
+  push.dirty = false;
+  if (push.timer) {
+    clearTimeout(push.timer);
+    push.timer = null;
+  }
+}
+
 function queuePushRefresh(changed, delay) {
   if (!push.enabled) return;
+  // No live client, no background rebuild. Clear the sections so they cannot leak
+  // into the first broadcast when a screen connects again.
+  if (!push.clients.size) {
+    if (cache.data) cache.at = 0;
+    clearIdlePushWork();
+    return;
+  }
   (changed || []).forEach((section) => push.changed.add(section));
   if (push.rebuilding) { push.dirty = true; return; }
   if (push.timer) clearTimeout(push.timer);
@@ -2749,6 +2810,10 @@ async function runPushRefresh() {
     if (push.rebuilding) push.dirty = true;
     return;
   }
+  if (!push.clients.size) {
+    clearIdlePushWork();
+    return;
+  }
   if (!cache.data || !push.statesReady) {
     push.changed.clear();
     return;
@@ -2806,13 +2871,19 @@ function onHaStateChanged(entityId, newState) {
   push.entitySeq.set(entityId, push.eventSeq);
   if (newState) push.shadow.set(entityId, newState);
   else push.shadow.delete(entityId);
+  // An event with no screen connected still updates the shadow. Expire the old
+  // snapshot cache (but keep cache.data for /api/health) so the next request rebuilds.
+  if (!push.clients.size && cache.data) cache.at = 0;
   if (!push.statesReady) return;
   if (/^calendar\./i.test(entityId) && calendarConfig().some((c) => c.entity_id === entityId)) {
     // A calendar event subscription handles this when it works. Without one, refresh by REST.
     if (!calendarCache.liveBySub.has(entityId)) scheduleCalendarRefresh();
     return;
   }
-  if (chores.matches(entityId)) chores.queueRefresh();
+  if (chores.matches(entityId)) {
+    if (push.clients.size) chores.queueRefresh();
+    else choresNeedsRefresh = true;
+  }
   const sections = watchedSections(entityId);
   if (sections.length) queuePushRefresh(sections);
 }
@@ -2896,8 +2967,11 @@ async function onPushReady(socket) {
   if (push.ws !== socket) return;
   await subscribeCalendars(socket);
   if (push.ws !== socket) return;
-  shopping.refresh({ force: true }).catch(shopping.noteError);
-  chores.refresh({ force: true }).catch(chores.noteError);
+  if (push.clients.size) {
+    shoppingNeedsRefresh = true;
+    choresNeedsRefresh = true;
+    refreshListReads();
+  }
   if (cache.data) queuePushRefresh(['sync'], 0);
 }
 
@@ -2917,6 +2991,29 @@ async function resyncShadowStates() {
   } finally {
     stateResyncRunning = false;
   }
+}
+
+// Nothing is watching while no event-stream client is connected. On the first client,
+// refresh what was skipped and announce a new snapshot revision right away.
+function wakePushClients() {
+  if (!push.clients.size || !push.enabled) return;
+  if (HA_TOKEN) refreshListReads();
+  ensureCalendarRange();
+  if (calendarNeedsRefresh) {
+    calendarNeedsRefresh = false;
+    refreshCalendarsREST();
+  }
+  if (shadowSnapshotReady() && Date.now() - push.lastSyncAt >= STATE_RESYNC_MS) {
+    resyncShadowStates();
+  }
+  if (cache.data) {
+    queuePushRefresh(['sync'], 0);
+    return;
+  }
+  // No cached snapshot yet: build one so connected clients get a revision to load.
+  snapshot().then((data) => {
+    if (data && cache.data && push.clients.size) broadcastSnapshot(['sync'], cache.data);
+  }).catch((error) => console.warn('[home] First snapshot after idle: ' + error.message));
 }
 
 function handleWsMessage(socket, msg) {
@@ -3094,18 +3191,16 @@ function startPushTimers() {
   if (watchdog.unref) watchdog.unref();
 
   const stateResync = setInterval(() => {
+    if (!push.clients.size) return;
     resyncShadowStates();
   }, STATE_RESYNC_MS);
   if (stateResync.unref) stateResync.unref();
 
   const calendarTimer = setInterval(() => {
     if (!push.enabled || !HA_TOKEN) return;
-    const calendars = calendarConfig();
-    if (!calendars.length) return;
-    const range = calendarRange(currentTimeZone());
-    if (calendarCache.rangeStart && calendarCache.rangeStart !== range.key && push.ws && push.state === 'connected') {
-      resubscribeCalendars();
-    }
+    if (!push.clients.size) return;
+    if (!calendarConfig().length) return;
+    ensureCalendarRange();
     refreshCalendarsREST();
   }, CALENDAR_TTL_MS);
   if (calendarTimer.unref) calendarTimer.unref();
@@ -3474,10 +3569,12 @@ const server = createServer(async (req, res) => {
       updated: cache.data ? cache.data.updated : null,
       push: push.state,
     }) + '\n\n');
+    const wasIdle = push.clients.size === 0;
     push.clients.add(res);
     const cleanup = () => { push.clients.delete(res); };
     res.on('close', cleanup);
     res.on('error', cleanup);
+    if (wasIdle) wakePushClients();
     return;
   }
 
@@ -3704,7 +3801,7 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/shopping') {
     if (readOnly) {
       try {
-        await shopping.refreshRead({ throttleMs: shoppingReadThrottle() });
+        await readShoppingList();
         json(res, 200, shopping.view());
       } catch (error) {
         shopping.noteError(error);
@@ -3727,7 +3824,7 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/chores') {
     if (readOnly) {
       try {
-        await chores.refreshRead({ throttleMs: choresReadThrottle() });
+        await readChoresList();
         json(res, 200, chores.view());
       } catch (error) {
         chores.noteError(error);
