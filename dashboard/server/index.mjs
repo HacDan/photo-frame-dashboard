@@ -2234,39 +2234,102 @@ function scheduleCalendarRefresh() {
   if (calendarRefreshTimer.unref) calendarRefreshTimer.unref();
 }
 
+// Photo metadata comes from NASA, Wikipedia and Immich. A slow or down photo host
+// must not hold the snapshot, so it refreshes in the background; the snapshot serves
+// the last good pictures and updates when new ones arrive.
+const photoRefresh = { loading: null };
+
+function currentPhotos() {
+  return photoCache.data.concat(immichCache.data);
+}
+
+function samePhotos(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((photo, i) => {
+    const other = b[i];
+    return photo && other && photo.src === other.src && photo.title === other.title && photo.date === other.date;
+  });
+}
+
+// Copy new pictures onto the slow data and cached snapshot so a cache hit and
+// /api/health show them at once, bump the snapshot revision, and tell live streams.
+function publishPhotos() {
+  if (!slowCache.data) return false;
+  const photos = currentPhotos();
+  if (!samePhotos(slowCache.data.photos, photos)) slowCache.data.photos = photos;
+  if (!cache.data || samePhotos(cache.data.photos, photos)) return false;
+  cache.data.photos = photos;
+  cache.at = Date.now();
+  stampSnapshot(cache.data);
+  broadcastSnapshot(['photos'], cache.data);
+  return true;
+}
+
+function schedulePhotoRefresh() {
+  if (photoRefresh.loading) return photoRefresh.loading;
+  let p;
+  p = Promise.all([pressPhotos(), immichPhotos()]).then(() => {
+    publishPhotos();
+  }).catch((error) => {
+    console.warn('[home] Photo refresh: ' + error.message);
+  }).finally(() => {
+    if (photoRefresh.loading === p) photoRefresh.loading = null;
+  });
+  photoRefresh.loading = p;
+  return p;
+}
+
+// A photo refresh can finish while a snapshot is being built. Apply the completed
+// photo list to the fresh snapshot before it is returned or broadcast. This reads
+// slowCache.data, not the live caches, so a half-finished refresh is never published.
+function syncCachedPhotos(snapshotData, announce) {
+  if (!slowCache.data) return false;
+  const photos = slowCache.data.photos;
+  if (!snapshotData || samePhotos(snapshotData.photos, photos)) return false;
+  snapshotData.photos = photos;
+  stampSnapshot(snapshotData);
+  cache.at = Date.now();
+  if (announce) broadcastSnapshot(['photos'], snapshotData);
+  return true;
+}
+
 async function loadSlowData() {
   const weatherId = family.weather_entity || 'weather.home';
   const old = slowCache.data;
-  const [config, services, photos, familyPhotos, hourly, daily, areas] = await Promise.all([
+  const [config, services, hourly, daily, areas] = await Promise.all([
     ha('/api/config'),
     // The music button uses a service list to tell Spotcast from the Spotify integration.
     ha('/api/services').catch((error) => {
       console.warn('[home] Music services: ' + error.message);
       return old ? old.services : [];
     }),
-    pressPhotos(),
-    immichPhotos(),
     forecast(weatherId, 'hourly'),
     forecast(weatherId, 'daily'),
     fetchAreas(),
   ]);
   const timeZone = (config && config.time_zone) || 'America/New_York';
   push.timeZone = timeZone;
-  return { timeZone, services, photos: photos.concat(familyPhotos), hourly, daily, areas };
+  return { timeZone, services, photos: currentPhotos(), hourly, daily, areas };
 }
 
 function ensureSlow(force) {
   if (!force && slowCache.data && Date.now() - slowCache.at < SLOW_TTL_MS) return Promise.resolve(slowCache.data);
   if (slowCache.loading) return slowCache.loading;
   let p;
+  const refreshed = () => {
+    schedulePhotoRefresh();
+  };
   p = loadSlowData().then((data) => {
     slowCache.data = data;
     slowCache.at = Date.now();
+    refreshed();
     return data;
   }).catch((error) => {
     if (slowCache.data) {
       console.warn('[home] Slow data refresh: ' + error.message + '; keeping the last values.');
       slowCache.at = Date.now();
+      refreshed();
       return slowCache.data;
     }
     throw error;
@@ -2371,6 +2434,7 @@ async function snapshot() {
     if (gen !== cache.gen) continue;
     cache.data = stampSnapshot(data);
     cache.at = Date.now();
+    syncCachedPhotos(cache.data, true);
     return cache.data;
   }
   return stampSnapshot(data);
@@ -2506,6 +2570,7 @@ async function runPushRefresh() {
     cache.data = stampSnapshot(data);
     cache.at = Date.now();
     cache.gen++;
+    syncCachedPhotos(cache.data, false);
     broadcastSnapshot(changed, cache.data);
   } catch (error) {
     console.warn('[home] Push snapshot: ' + error.message);
