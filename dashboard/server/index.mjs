@@ -394,6 +394,17 @@ function stampSnapshot(data) {
   return data;
 }
 
+function snapshotContentKey(data) {
+  const copy = { ...data };
+  delete copy.updated;
+  delete copy.revision;
+  return JSON.stringify(copy);
+}
+
+function sameSnapshotContent(a, b) {
+  return !!a && !!b && snapshotContentKey(a) === snapshotContentKey(b);
+}
+
 function invalidateCache() {
   cache.data = null;
   cache.at = 0;
@@ -2898,6 +2909,12 @@ async function runPushRefresh() {
     // An action can clear the cache while this build runs. Do not cache old state;
     // the action's own refresh or the next event builds a fresh snapshot.
     if (gen !== cache.gen || !cache.data) return;
+    if (sameSnapshotContent(cache.data, data)) {
+      // A noisy entity changed an attribute the dashboard does not show. Keep the old
+      // snapshot and revision so screens do not reload for nothing.
+      cache.at = Date.now();
+      return;
+    }
     cache.data = stampSnapshot(data);
     cache.at = Date.now();
     cache.gen++;
@@ -2935,7 +2952,27 @@ function wsText(data) {
   return String(data);
 }
 
-function onHaStateChanged(entityId, newState) {
+// Cast and music integrations emit media_position / duration attribute updates several
+// times a second while playing. The snapshot does not show those fields; only queue a
+// rebuild when a field the dashboard renders changed.
+const MEDIA_SNAPSHOT_ATTRS = [
+  'friendly_name', 'media_title', 'media_artist', 'media_series_title', 'app_name',
+  'source', 'source_list', 'entity_picture', 'volume_level', 'is_volume_muted',
+  'supported_features',
+];
+
+function mediaStateAffectsSnapshot(oldState, newState) {
+  if (!oldState || !newState) return true;
+  if (oldState.state !== newState.state) return true;
+  const before = oldState.attributes || {};
+  const after = newState.attributes || {};
+  for (const key of MEDIA_SNAPSHOT_ATTRS) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) return true;
+  }
+  return false;
+}
+
+function onHaStateChanged(entityId, newState, oldState) {
   if (!entityId) return;
   push.lastEventAt = Date.now();
   push.eventSeq += 1;
@@ -2956,13 +2993,16 @@ function onHaStateChanged(entityId, newState) {
     else choresNeedsRefresh = true;
   }
   const sections = watchedSections(entityId);
-  if (sections.length) queuePushRefresh(sections);
+  if (sections.length) {
+    if (/^media_player\./i.test(entityId) && !mediaStateAffectsSnapshot(oldState, newState)) return;
+    queuePushRefresh(sections);
+  }
 }
 
 function handleStateEvent(event) {
   if (!event || event.event_type !== 'state_changed') return;
   const data = event.data || {};
-  onHaStateChanged(data.entity_id, data.new_state);
+  onHaStateChanged(data.entity_id, data.new_state, data.old_state);
   const press = doorbellPressFromChange(data, Date.now());
   if (!press) {
     // Keep an ignored old or restored press out of the snapshot fallback too. Do not mark
