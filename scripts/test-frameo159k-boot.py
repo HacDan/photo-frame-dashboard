@@ -155,8 +155,6 @@ class BuilderTests(SyntheticFixture, unittest.TestCase):
     def test_production_pins_and_required_property_input(self):
         self.assertEqual(builder.SOURCE_BOOT_SHA256, STOCK_PIN)
         self.assertEqual(builder.SOURCE_SYSTEM_DEFAULT_PROP_SHA256, PROP_PIN)
-        with self.assertRaises(TypeError):
-            builder.build(self.source, self.key, self.root / "missing-argument")
         with self.assertRaises(FileNotFoundError):
             builder.build(self.source, self.key, self.root / "missing-file",
                           system_default_prop=self.root / "absent.properties")

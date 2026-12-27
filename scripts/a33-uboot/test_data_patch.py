@@ -210,7 +210,16 @@ sys.exit(rc)
 """
 
 
-class GeneratedScriptTests(DataPatchTests):
+class GeneratedScriptTests(unittest.TestCase):
+    # Reuse the fixture helpers without inheriting the tests (which would rerun them).
+    setUp = DataPatchTests.setUp
+    run_prepare = DataPatchTests.run_prepare
+    scripts = DataPatchTests.scripts
+    disk = DataPatchTests.disk
+    verify = DataPatchTests.verify
+    verify_fails = DataPatchTests.verify_fails
+    edit_plan = DataPatchTests.edit_plan
+
     def execute(self, *, restore=False, partial=False, fail=None, corrupt_read=None,
                 unexpected=False, stale_flags=False, nulldev=None):
         # Use two real planner ranges/payloads, but no device files.

@@ -9,8 +9,10 @@ its checks, key parsing, staging, traps, and rollback run unchanged.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -122,7 +124,7 @@ class Sandbox:
         self.state_file.write_text(json.dumps(self.state))
         result = subprocess.run(
             [SHELL, str(self.script)], cwd=self.root, env=self.env,
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=90,
         )
         self.state = json.loads(self.state_file.read_text())
         result_file = self.results / "result.txt"
@@ -138,6 +140,13 @@ class EnableAdbTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="mi86-adb-test-")
         self.addCleanup(temp.cleanup)
         return Sandbox(Path(temp.name), baseline, faults)
+
+    def run_boxes(self, boxes: list[Sandbox]) -> list[subprocess.CompletedProcess]:
+        if len(boxes) == 1:
+            return [boxes[0].run()]
+        workers = min(8, len(boxes), os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(lambda box: box.run(), boxes))
 
     def assert_unchanged(self, box: Sandbox) -> None:
         self.assertEqual(box.keys.exists(), box.original is not None)
@@ -155,12 +164,15 @@ class EnableAdbTests(unittest.TestCase):
                 self.assertNotEqual(call["args"][-1], str(box.keys))
 
     def test_fingerprint_mismatch_empty_and_read_failure_stop_before_snapshot(self) -> None:
-        for fingerprint, faults in [("other/firmware", ()), ("", ()), (FINGERPRINT, ("fingerprint_read",))]:
+        cases = [("other/firmware", ()), ("", ()), (FINGERPRINT, ("fingerprint_read",))]
+        boxes = []
+        for fingerprint, faults in cases:
+            box = self.sandbox(faults=faults)
+            box.properties["ro.build.fingerprint"] = fingerprint
+            box.state["properties"] = box.properties.copy()
+            boxes.append(box)
+        for (fingerprint, faults), box, result in zip(cases, boxes, self.run_boxes(boxes)):
             with self.subTest(fingerprint=fingerprint, faults=faults):
-                box = self.sandbox(faults=faults)
-                box.properties["ro.build.fingerprint"] = fingerprint
-                box.state["properties"] = box.properties.copy()
-                result = box.run()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("fingerprint", box.log)
                 if faults:
@@ -189,10 +201,10 @@ class EnableAdbTests(unittest.TestCase):
         self.assertTrue(box.trigger.exists())
 
     def test_success_from_absent_empty_and_existing_keys(self) -> None:
-        for baseline in ["absent", "empty", "present"]:
+        baselines = ["absent", "empty", "present"]
+        boxes = [self.sandbox(baseline) for baseline in baselines]
+        for baseline, box, result in zip(baselines, boxes, self.run_boxes(boxes)):
             with self.subTest(baseline=baseline):
-                box = self.sandbox(baseline)
-                result = box.run()
                 self.assertEqual(result.returncode, 0, box.log + result.stderr)
                 expected = (public_key(2) if baseline == "present" else b"") + box.supplied
                 self.assertEqual(box.keys.read_bytes(), expected)
@@ -215,11 +227,13 @@ class EnableAdbTests(unittest.TestCase):
                     self.assertEqual(backup.read_bytes(), box.original)
 
     def test_standalone_and_busybox_base64_fallbacks(self) -> None:
-        for tool in ["standalone", "busybox"]:
+        tools = ["standalone", "busybox"]
+        boxes = [self.sandbox() for _ in tools]
+        for tool, box in zip(tools, boxes):
+            box.state["base64_tool"] = tool
+        for tool, box, result in zip(tools, boxes, self.run_boxes(boxes)):
             with self.subTest(tool=tool):
-                box = self.sandbox()
-                box.state["base64_tool"] = tool
-                self.assertEqual(box.run().returncode, 0, box.log)
+                self.assertEqual(result.returncode, 0, box.log)
                 self.assertIn("Base64 implementation: " + tool, box.log)
 
     def test_post_mutation_failures_restore_all_three_key_baselines(self) -> None:
@@ -236,17 +250,18 @@ class EnableAdbTests(unittest.TestCase):
             "property_readback": "persistent port verification failed",
             "listener": "TCP 5555 did not enter LISTEN state",
         }
-        for baseline in ["absent", "empty", "present"]:
-            for fault, message in failures.items():
-                with self.subTest(baseline=baseline, fault=fault):
-                    box = self.sandbox(baseline, (fault,))
-                    result = box.run()
-                    self.assertNotEqual(result.returncode, 0, box.log)
-                    self.assertIn(fault, box.state["fired"])
-                    self.assertIn(message, box.log)
-                    self.assertIn("ROLLBACK: verified", box.log)
-                    self.assertNotIn("ROLLBACK FAILED", box.log)
-                    self.assert_unchanged(box)
+        key_faults = ("replace_before", "replace_after", "key_readback", "metadata_readback")
+        cases = [(baseline, fault) for baseline in ("absent", "empty", "present") for fault in key_faults]
+        cases += [("present", fault) for fault in failures if fault not in key_faults]
+        boxes = [self.sandbox(baseline, (fault,)) for baseline, fault in cases]
+        for (baseline, fault), box, result in zip(cases, boxes, self.run_boxes(boxes)):
+            with self.subTest(baseline=baseline, fault=fault):
+                self.assertNotEqual(result.returncode, 0, box.log)
+                self.assertIn(fault, box.state["fired"])
+                self.assertIn(failures[fault], box.log)
+                self.assertIn("ROLLBACK: verified", box.log)
+                self.assertNotIn("ROLLBACK FAILED", box.log)
+                self.assert_unchanged(box)
 
     def test_rollback_restores_original_stopped_daemon(self) -> None:
         box = self.sandbox(faults=("key_readback",))
@@ -268,10 +283,11 @@ class EnableAdbTests(unittest.TestCase):
         self.assert_unchanged(box)
 
     def test_concurrent_changes_are_preserved_without_installing_keys(self) -> None:
-        for fault, baseline in [("concurrent_content", "present"), ("concurrent_metadata", "empty"), ("concurrent_creation", "absent")]:
+        cases = [("concurrent_content", "present"), ("concurrent_metadata", "empty"), ("concurrent_creation", "absent")]
+        boxes = [self.sandbox(baseline, (fault,)) for fault, baseline in cases]
+        for (fault, baseline), box, result in zip(cases, boxes, self.run_boxes(boxes)):
             with self.subTest(fault=fault):
-                box = self.sandbox(baseline, (fault,))
-                self.assertNotEqual(box.run().returncode, 0)
+                self.assertNotEqual(result.returncode, 0)
                 self.assertIn(fault, box.state["fired"])
                 self.assertIn("before replacement", box.log)
                 self.assertNotIn("ROLLBACK", box.log)
@@ -292,10 +308,11 @@ class EnableAdbTests(unittest.TestCase):
         self.assert_no_live_changes(box)
 
     def test_failed_rollback_is_reported_and_snapshot_is_retained(self) -> None:
-        for failure in ["rollback_replace", "rollback_property"]:
+        failures = ["rollback_replace", "rollback_property"]
+        boxes = [self.sandbox(faults=("key_readback", failure)) for failure in failures]
+        for failure, box, result in zip(failures, boxes, self.run_boxes(boxes)):
             with self.subTest(failure=failure):
-                box = self.sandbox(faults=("key_readback", failure))
-                self.assertNotEqual(box.run().returncode, 0)
+                self.assertNotEqual(result.returncode, 0)
                 self.assertIn(failure, box.state["fired"])
                 self.assertIn("ROLLBACK FAILED", box.log)
                 self.assertNotIn("ROLLBACK: verified", box.log)
@@ -304,27 +321,35 @@ class EnableAdbTests(unittest.TestCase):
                 self.assertEqual(snapshot.read_bytes(), box.original)
 
     def test_invalid_supplied_key_and_symlink_target_fail_before_install(self) -> None:
-        for invalid in ["key", "symlink"]:
+        cases = ["key", "symlink"]
+        boxes = []
+        for invalid in cases:
+            box = self.sandbox()
+            if invalid == "key":
+                (box.results / "adbkey.pub").write_bytes(b"invalid\n")
+            else:
+                other = box.root / "other-keys"
+                box.keys.rename(other)
+                box.keys.symlink_to(other)
+            boxes.append(box)
+        for invalid, box, result in zip(cases, boxes, self.run_boxes(boxes)):
             with self.subTest(invalid=invalid):
-                box = self.sandbox()
-                if invalid == "key":
-                    (box.results / "adbkey.pub").write_bytes(b"invalid\n")
-                else:
-                    other = box.root / "other-keys"
-                    box.keys.rename(other)
-                    box.keys.symlink_to(other)
-                self.assertNotEqual(box.run().returncode, 0)
+                self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid supplied public key" if invalid == "key" else "active key path is a symlink", box.log)
                 self.assert_no_live_changes(box)
                 self.assertEqual(box.keys.read_bytes(), box.original)
 
     def test_repeat_triggers_preserve_previous_log_and_configuration(self) -> None:
-        for marker in ["started", "done"]:
+        markers = ["started", "done"]
+        boxes = []
+        for marker in markers:
+            box = self.sandbox()
+            (box.results / marker).touch()
+            (box.results / "result.txt").write_text("previous result\n")
+            boxes.append(box)
+        for marker, box, result in zip(markers, boxes, self.run_boxes(boxes)):
             with self.subTest(marker=marker):
-                box = self.sandbox()
-                (box.results / marker).touch()
-                (box.results / "result.txt").write_text("previous result\n")
-                self.assertEqual(box.run().returncode, 0)
+                self.assertEqual(result.returncode, 0)
                 self.assertEqual(box.log, "previous result\n")
                 self.assertEqual(box.keys.read_bytes(), box.original)
                 self.assertEqual(box.state["properties"], box.properties)

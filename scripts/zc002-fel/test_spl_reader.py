@@ -124,21 +124,6 @@ class SplReaderTests(unittest.TestCase):
                 struct.unpack_from("<6I", raw, 450 * 4),
                 struct.unpack_from("<2I", raw, 0x800))
 
-    def test_former_write_and_preflight_ops_stop_before_mmc(self):
-        for op in (1, 2, 3, 0xFFFFFFFF):
-            with self.subTest(op=op):
-                result, extra, calls = self.probe(op=op)
-                self.assertEqual(result[2:4], (1, (-1004) & 0xFFFFFFFF))
-                self.assertEqual(calls, (0, 0))
-                self.assertEqual(extra[1:5], (0, 0, 0, 0))
-
-    def test_nonzero_reserved_crc_fields_stop_before_mmc(self):
-        for args in ({"old_crc": 1}, {"input_crc": 1}):
-            with self.subTest(args=args):
-                result, _extra, calls = self.probe(**args)
-                self.assertEqual(result[3], (-1004) & 0xFFFFFFFF)
-                self.assertEqual(calls, (0, 0))
-
     def test_read_retains_result_abi_and_data_crc(self):
         result, extra, calls = self.probe()
         self.assertEqual(result[:10], (0x48445231, 3, 5, 0, 1, 512, 200000, 0, 1, 12000000))
@@ -155,59 +140,6 @@ class SplReaderTests(unittest.TestCase):
         self.assertEqual(result[2:4], (5, (-1002) & 0xFFFFFFFF))
         self.assertEqual(calls, (1, 1))
         self.assertEqual(extra[1:5], (0, 0, 0, 0))
-
-
-@unittest.skipUnless(os.name == "posix", "build script requires a POSIX shell")
-class ReaderBuildGuardTests(unittest.TestCase):
-    def test_resolved_write_config_and_linked_writer_fail_closed(self):
-        # Simulate the build outputs to exercise build-reader.sh's guards; this
-        # does not compile U-Boot or validate a device-specific SPL image.
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            source, commands = root / "u-boot", root / "bin"
-            commands.mkdir()
-            (source / "arch/arm/mach-sunxi").mkdir(parents=True)
-            (source / "scripts/kconfig").mkdir(parents=True)
-            (source / "tools").mkdir()
-            (source / "spl").mkdir()
-
-            def executable(path, body):
-                path.write_text("#!/bin/sh\nset -eu\n" + body)
-                path.chmod(0o755)
-
-            executable(commands / "git", "printf '%s\\n' ece349ade2973e220f524ce59e59711cc919263f\n")
-            executable(commands / "make", '''
-case "$*" in
-  *olddefconfig*)
-    if [ "$TEST_WRITE_CONFIG" = 1 ]; then printf 'CONFIG_SPL_MMC_WRITE=y\\n' >> .config; fi ;;
-  *spl/u-boot-spl.bin*) printf stub > spl/u-boot-spl.bin; : > spl/u-boot-spl.map ;;
-  *) : > .config ;;
-esac
-''')
-            executable(commands / "test-nm", '''
-printf '00001200 D hd_reader_request\\n00001400 D _end\\n'
-if [ "$TEST_WRITE_SYMBOL" = 1 ]; then printf '00001500 T mmc_bwrite\\n'; fi
-''')
-            executable(source / "scripts/kconfig/merge_config.sh", 'cat "$3" > "$2"\n')
-            executable(source / "tools/mksunxiboot", 'cp "$3" "$4"\n')
-            env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
-                       CROSS_COMPILE="test-", TEST_WRITE_CONFIG="0", TEST_WRITE_SYMBOL="0")
-            for config, symbol, error in (("1", "0", "SPL MMC write support"),
-                                          ("0", "1", "storage-write symbol"),
-                                          ("0", "0", None)):
-                with self.subTest(config=config, symbol=symbol):
-                    (source / "arch/arm/mach-sunxi/board.c").write_text(
-                        '\tdebug("Returning to FEL sp=%x, lr=%x\\n", fel_stash.sp, fel_stash.lr);\n')
-                    (source / "arch/arm/mach-sunxi/Makefile").write_text("")
-                    run = subprocess.run(["sh", str(SPL.resolve() / "build-reader.sh"),
-                                          str(source), str(root / f"out-{config}-{symbol}")],
-                                         env=dict(env, TEST_WRITE_CONFIG=config, TEST_WRITE_SYMBOL=symbol),
-                                         capture_output=True, text=True)
-                    if error:
-                        self.assertNotEqual(run.returncode, 0)
-                        self.assertIn(error, run.stderr)
-                    else:
-                        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":

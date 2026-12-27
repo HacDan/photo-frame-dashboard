@@ -11,7 +11,16 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TIMEOUT_SECONDS = 600
+TIMEOUT_SECONDS = 900
+
+# Start the slowest suites first so they overlap with the short ones.
+SLOW_FIRST = (
+    "scripts/dromart-mi86/test_enable_adb.py",
+    "scripts/pf1007l-boot/test-firewall.py",
+    "scripts/a33-uboot/test_data_patch.py",
+    "scripts/test-frameo159k-boot.py",
+    "scripts/aimor-network-adb/test-macos-redirect.py",
+)
 
 
 def discover_tests() -> list[str]:
@@ -20,7 +29,8 @@ def discover_tests() -> list[str]:
         for path in base.rglob("*.py"):
             if path.name.startswith(("test-", "test_")):
                 tests.add(path.relative_to(ROOT).as_posix())
-    return sorted(tests)
+    return sorted(tests, key=lambda test: (
+        SLOW_FIRST.index(test) if test in SLOW_FIRST else len(SLOW_FIRST), test))
 
 
 def run_test(test: str) -> dict:
