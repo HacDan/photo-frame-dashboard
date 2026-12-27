@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var D = window.DATA;
-  var V = { el: null, timer: null, age: 0, slots: {}, failed: {} };
+  var V = { el: null, timer: null, age: 0, slots: {}, failed: {}, sig: '' };
   var REFRESH_SEC = 20;
   var SMALL_W = 640;
   var BIG_W = 1024;
@@ -84,6 +84,17 @@
     bindImageErrors();
   }
 
+  // What the camera wall depends on. A snapshot update that does not change any of
+  // this must not rebuild the tiles (each new image tag refetches /api/camera).
+  function signature() {
+    return JSON.stringify([
+      D.camerasLive ? 1 : 0,
+      list().map(function (c) {
+        return [c.id, c.name, c.seed || '', c.available !== false, !!c.featured];
+      })
+    ]);
+  }
+
   function render() {
     if (!V.el) return;
     var items = list();
@@ -93,6 +104,7 @@
     if (count) count.textContent = countLabel(items.length);
     if (updated) updated.textContent = 'just now';
     if (!body) return;
+    V.sig = signature();
     var view = arrange(items);
     V.slots = view ? view.slots : {};
     V.failed = {};
@@ -162,7 +174,7 @@
   }
 
   function start() {
-    clearInterval(V.timer);
+    if (V.timer) return;
     V.timer = setInterval(tick, 1000);
   }
 
@@ -195,12 +207,15 @@
       '</div>';
       el.addEventListener('click', onClick);
     }
-    render();
+    if (V.sig !== signature()) render();
     start();
   }
 
   function resume() {
-    render();
+    // Coming back to the wall needs fresh snapshots, but the tiles can stay in place
+    // when nothing in the camera list changed. Only the image URLs and ages need an update.
+    if (V.sig !== signature()) render();
+    else if (D.camerasLive) refresh();
     start();
   }
 
