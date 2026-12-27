@@ -67,30 +67,30 @@
       (m.time ? '<div class="cap-time">' + m.time + '</div>' : '') +
       '</div>';
   }
-  function kb(p, still) {
+  function kb(p, still, big) {
     var dx = (Math.random() > 0.5 ? 1 : -1) * (1 + Math.random() * 2.5) + '%';
     var dy = (Math.random() > 0.5 ? 1 : -1) * (0.5 + Math.random() * 1.5) + '%';
-    return '<div class="kb' + (still ? ' kb--still' : '') + '" style="--dx:' + dx + ';--dy:' + dy + '"><img src="' + src(p, true) + '" alt=""></div>';
+    return '<div class="kb' + (still ? ' kb--still' : '') + '" style="--dx:' + dx + ';--dy:' + dy + '"><img src="' + src(p, big !== false) + '" alt=""></div>';
   }
 
   var BUILD = {
     cover: function (ps, o) {
       var p = ps[0];
       if (p.o === 'p') {
-        return '<div class="slide slide--fit"><img class="blurfill" src="' + src(p) + '" alt=""><img class="fitimg" src="' + src(p, true) + '" alt="">' + (o.captions ? caption(ps) : '') + '</div>';
+        return '<div class="slide slide--fit"><img class="blurfill" src="' + src(p) + '" alt=""><img class="fitimg" src="' + src(p, !o.small) + '" alt="">' + (o.captions ? caption(ps) : '') + '</div>';
       }
-      return '<div class="slide slide--cover">' + kb(p) + (o.captions ? caption(ps) : '') + '</div>';
+      return '<div class="slide slide--cover">' + kb(p, false, !o.small) + (o.captions ? caption(ps) : '') + '</div>';
     },
     pair: function (ps, o) {
-      return '<div class="slide slide--pair"><div class="pane">' + kb(ps[0], true) + '</div><div class="pane">' + kb(ps[1], true) + '</div>' + (o.captions ? caption(ps, 'm') : '') + '</div>';
+      return '<div class="slide slide--pair"><div class="pane">' + kb(ps[0], true, !o.small) + '</div><div class="pane">' + kb(ps[1], true, !o.small) + '</div>' + (o.captions ? caption(ps, 'm') : '') + '</div>';
     },
     collage: function (ps, o) {
-      return '<div class="slide slide--collage"><div class="pane pane--a">' + kb(ps[0], true) + '</div><div class="pane pane--b">' + kb(ps[1], true) + '</div><div class="pane pane--c">' + kb(ps[2], true) + '</div>' + (o.captions ? caption(ps, 'm') : '') + '</div>';
+      return '<div class="slide slide--collage"><div class="pane pane--a">' + kb(ps[0], true, !o.small) + '</div><div class="pane pane--b">' + kb(ps[1], true, !o.small) + '</div><div class="pane pane--c">' + kb(ps[2], true, !o.small) + '</div>' + (o.captions ? caption(ps, 'm') : '') + '</div>';
     },
-    polaroid: function (ps) {
+    polaroid: function (ps, o) {
       var p = ps[0], m = App.photoMeta(p), rot = (Math.random() * 5 - 2.5).toFixed(1);
       return '<div class="slide slide--polaroid"><img class="blurfill" src="' + src(p) + '" alt="">' +
-        '<figure class="polaroid polaroid--' + p.o + '" style="transform:rotate(' + rot + 'deg)"><div class="polaroid-img"><img src="' + src(p, true) + '" alt=""></div>' +
+        '<figure class="polaroid polaroid--' + p.o + '" style="transform:rotate(' + rot + 'deg)"><div class="polaroid-img"><img src="' + src(p, !o.small) + '" alt=""></div>' +
         '<figcaption class="serif"><i>' + App.esc(m.place) + ', ' + (m.time ? m.date : m.monthYear) + '</i>' +
         (m.time ? '<span class="pol-time">' + m.time + '</span>' : '') + '</figcaption></figure></div>';
     }
@@ -99,7 +99,7 @@
   var MAX_HISTORY = 60;
   App.Slideshow = function (el, opts) {
     this.el = el;
-    this.o = Object.assign({ layout: 'auto', interval: 15000, captions: true }, opts || {});
+    this.o = Object.assign({ layout: 'auto', interval: 15000, captions: true, small: false }, opts || {});
     this.queue = [];
     this.nav = !!this.o.nav;
     this.history = [];
