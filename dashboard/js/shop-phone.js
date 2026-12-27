@@ -63,7 +63,7 @@ import {
     busy: {}, qtyBusy: {}, moving: {}, flashId: '', flashScroll: true,
     loading: false, again: false,
     loaded: false, loadFailed: false, loadError: 0,
-    stream: null, streamOpen: false, streamOpened: false, adding: false
+    stream: null, streamOpen: false, streamOpened: false, adding: false, reloadOnLoadEnd: false
   };
   var pollTimer = null;
   // While the live stream is open it carries shopping changes; a slower poll is a backup.
@@ -449,7 +449,16 @@ import {
       setNet(false, keyNeeded ? 'Key needed' : 'Offline');
     }).finally(function () {
       S.loading = false;
-      if (S.again) { S.again = false; load(); }
+      if (S.again) {
+        S.again = false;
+        S.reloadOnLoadEnd = false;
+        load();
+      } else if (S.reloadOnLoadEnd) {
+        // The stream opened while this load was in flight. If that load failed, retry
+        // once now instead of waiting for the 60 s backup poll.
+        S.reloadOnLoadEnd = false;
+        if (S.loadFailed && S.streamOpen) load();
+      }
     });
   }
 
@@ -632,8 +641,10 @@ import {
       var first = !S.streamOpened;
       S.streamOpened = true;
       // The first open follows the initial load() at page start. Reload only after
-      // a reconnect, or when that first load failed.
-      if (!first || S.loadFailed) load();
+      // a reconnect, when that first load failed, or once if it fails while in flight.
+      if (!first) load();
+      else if (S.loading) S.reloadOnLoadEnd = true;
+      else if (S.loadFailed) load();
       schedulePoll();
     };
     stream.addEventListener('shopping', function (event) {
@@ -647,6 +658,7 @@ import {
     stream.onerror = function () {
       // EventSource reconnects by itself. Keep the list usable while it does.
       S.streamOpen = false;
+      S.reloadOnLoadEnd = false;
       setNet(false);
       schedulePoll();
     };
@@ -719,6 +731,7 @@ import {
     if (S.stream) { S.stream.close(); S.stream = null; }
     S.streamOpen = false;
     S.streamOpened = false;
+    S.reloadOnLoadEnd = false;
   });
   window.addEventListener('pageshow', function (event) {
     // The first pageshow event fires on page load, after the initial load() below.
@@ -728,6 +741,7 @@ import {
     paintQuick();
     load();
     connectStream();
+    schedulePoll();
   });
 
   S.query = el.input.value || '';
