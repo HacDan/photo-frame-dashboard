@@ -242,6 +242,13 @@
   App.rerender = function () {
     if (App.current) App.views[App.current].show($('#view-' + App.current), { rerender: true });
   };
+  // Tell views data changed. When `rerender` is true the current view is rebuilt below,
+  // so its own data listener must not paint the same screen a second time.
+  App.dataChanged = function (rerender) {
+    App._renderingCurrent = !!rerender;
+    try { App.emit('data'); } finally { App._renderingCurrent = false; }
+    if (rerender) App.rerender();
+  };
 
   // ------------------------------------------------------------ toasts (single, with undo)
   var toastTimer;

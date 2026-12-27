@@ -435,5 +435,5 @@ import { DEFAULT_STORE, newestOpen } from '../shopping-shared.js';
     renderMusic();
     if (n.getMinutes() === 0) { V.el.querySelector('.h-weather').innerHTML = weather(); V.el.querySelector('.h-lanes').innerHTML = lanes(); }
   });
-  App.on('data', function () { if (App.current === 'home') paint(); });
+  App.on('data', function () { if (App.current === 'home' && !App._renderingCurrent) paint(); });
 })();

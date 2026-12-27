@@ -232,7 +232,9 @@
     clearInterval(this.timer);
     this.timer = setInterval(function () { self.advance(); }, this.o.interval);
   };
-  S.start = function () { if (!this.current) this.next(); else this.restart(); };
+  // A view that is shown again after an in-place repaint keeps its timer; restarting
+  // would only reset the countdown and schedule an extra paint.
+  S.start = function () { if (!this.current) this.next(); else if (!this.timer) this.restart(); };
   S.stop = function () { clearInterval(this.timer); this.timer = null; };
   // Open one specific photo in the Photos view. It shows alone in the cover layout,
   // and comes out of the queue so the next slide is not the same picture again.
