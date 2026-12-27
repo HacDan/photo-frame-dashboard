@@ -326,11 +326,13 @@ const HOST = process.env.HOMEHQ_HOST || '127.0.0.1';
 const PUBLIC_HOST = (process.env.HOMEHQ_PUBLIC_HOST || '').trim();
 const CACHE_MS = 30_000;
 const SLOW_TTL_MS = 5 * 60 * 1000;
-const CALENDAR_TTL_MS = 5 * 60 * 1000;
+const CALENDAR_TTL_MS = Math.max(100, Number(process.env.HOMEHQ_CALENDAR_TTL_MS) || 5 * 60 * 1000);
 // Safety resync of the state shadow while push is connected (tests can shorten it).
 const STATE_RESYNC_MS = Math.max(100, Number(process.env.HOMEHQ_STATE_RESYNC_MS) || 10 * 60 * 1000);
 // Safety fallback for todo list reads while push keeps them live (tests can shorten it).
 const LIST_PUSH_FALLBACK_MS = Math.max(500, Number(process.env.HOMEHQ_LIST_FALLBACK_MS) || 5 * 60 * 1000);
+// While calendar push subscriptions keep every calendar live, poll REST only hourly.
+const CALENDAR_PUSH_FALLBACK_MS = Math.max(1000, Number(process.env.HOMEHQ_CALENDAR_FALLBACK_MS) || 60 * 60 * 1000);
 const PUSH_DEBOUNCE_MS = 200;
 const STREAM_HEARTBEAT_MS = 20_000;
 const DOORBELL_FRESH_MS = 30_000;
@@ -2512,6 +2514,12 @@ function ensureCalendarRange() {
   }
 }
 
+function calendarsPushCurrent() {
+  if (!push.enabled || push.state !== 'connected') return false;
+  const calendars = calendarConfig();
+  return calendars.length > 0 && calendars.every((c) => calendarCache.liveBySub.has(c.entity_id));
+}
+
 async function refreshCalendarsREST() {
   // Background calendar refreshes only run while a screen is listening.
   if (!push.clients.size) {
@@ -3312,6 +3320,10 @@ function startPushTimers() {
     if (!push.clients.size) return;
     if (!calendarConfig().length) return;
     ensureCalendarRange();
+    // Subscriptions keep every calendar current. Poll REST only as an occasional
+    // safety net, not every five minutes.
+    if (calendarsPushCurrent() && calendarCache.restAt &&
+        Date.now() - calendarCache.restAt < CALENDAR_PUSH_FALLBACK_MS) return;
     refreshCalendarsREST();
   }, CALENDAR_TTL_MS);
   if (calendarTimer.unref) calendarTimer.unref();
