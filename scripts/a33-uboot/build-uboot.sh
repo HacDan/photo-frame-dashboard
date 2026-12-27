@@ -32,18 +32,20 @@ docker build -q -t pf1007l-uboot-build "$HERE" > /dev/null
 mkdir -p "$OUT"
 cp "$HERE/ums-readonly.cmd" "$OUT/"
 
+# Build out-of-tree from the read-only /src mount. The build directories stay in $OUT,
+# so later runs reuse unchanged objects. The warmup build only needs the SPL, not the
+# full U-Boot; a second full build was wasted work.
 docker run --rm -v "$SRC":/src:ro -v "$OUT":/out pf1007l-uboot-build bash -c '
 set -e
 export CROSS_COMPILE=arm-linux-gnueabihf-
-cp -a /src /tmp/src && cd /tmp/src
-make O=/build pf1007l_backup_defconfig > /dev/null
-make O=/build -j"$(nproc)" > /out/build.log 2>&1 || { tail -40 /out/build.log; exit 1; }
-cp /build/u-boot-sunxi-with-spl.bin /build/.config /out/
-make O=/warmup pf1007l_backup_defconfig > /dev/null
-make O=/warmup KCFLAGS=-DPF1007L_DRAM_WARMUP -j"$(nproc)" >> /out/build.log 2>&1 || { tail -40 /out/build.log; exit 1; }
-cp /warmup/spl/sunxi-spl.bin /out/sunxi-spl-warmup.bin
+make -C /src O=/out/build pf1007l_backup_defconfig > /dev/null
+make -C /src O=/out/build -j"$(nproc)" > /out/build.log 2>&1 || { tail -40 /out/build.log; exit 1; }
+cp /out/build/u-boot-sunxi-with-spl.bin /out/build/.config /out/
+make -C /src O=/out/warmup pf1007l_backup_defconfig > /dev/null
+make -C /src O=/out/warmup KCFLAGS=-DPF1007L_DRAM_WARMUP -j"$(nproc)" spl/sunxi-spl.bin >> /out/build.log 2>&1 || { tail -40 /out/build.log; exit 1; }
+cp /out/warmup/spl/sunxi-spl.bin /out/sunxi-spl-warmup.bin
 mkimage -C none -A arm -T script -d /out/ums-readonly.cmd /out/ums-readonly.scr > /dev/null
-grep -E "^CONFIG_(DRAM_CLK|DRAM_ZQ|MMC_SUNXI_SLOT_EXTRA|USB_MUSB_GADGET|CMD_USB_MASS_STORAGE|CRC32_VERIFY|BOOTDELAY)=" /build/.config
+grep -E "^CONFIG_(DRAM_CLK|DRAM_ZQ|MMC_SUNXI_SLOT_EXTRA|USB_MUSB_GADGET|CMD_USB_MASS_STORAGE|CRC32_VERIFY|BOOTDELAY)=" /out/build/.config
 '
 
 # The SPL must stay clear of the early stack/global-data area (about 0x5f20 with the
