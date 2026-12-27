@@ -16,6 +16,8 @@ COPY --from=build --chown=node:node /app/dist ./dist
 RUN mkdir -p /app/state && chown node:node /app/state
 USER node
 EXPOSE 8787
+# BusyBox wget probes loopback without starting a second Node process every 30 seconds.
+# Loopback requests do not need the access key (isLocalRequest in server/index.mjs).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.HOMEHQ_PORT || 8787) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD wget -q -O /dev/null "http://127.0.0.1:${HOMEHQ_PORT:-8787}/api/health" || exit 1
 CMD ["node", "server/index.mjs"]
