@@ -7,7 +7,7 @@
     el: null, pending: {}, scene: null, camTimer: null, camAge: 4,
     pihole: null, piholeBusy: false, piholeTimer: null, piholeNext: 0, piholeSeq: 0,
     scriptBusy: {}, alarmBusy: false, chimeBusy: false, outsideBusy: false,
-    mediaHold: null,
+    mediaHold: null, sig: '',
   };
 
   function dev(id) { return D.devices.filter(function (d) { return d.id === id; })[0]; }
@@ -808,6 +808,17 @@
     App.emit('data');
   }
 
+  // What paint() shows. A snapshot update (for example weather or a person arriving)
+  // that leaves all of this the same must not rebuild the page or refresh the camera.
+  function signature() {
+    return JSON.stringify([
+      D.controlLive ? 1 : 0, D.camerasLive ? 1 : 0, D.mediaLive ? 1 : 0,
+      (D.live && D.live.source) || '',
+      D.devices, D.rooms, D.cameras || [], D.house, D.safety, D.alarm, D.frontDoor,
+      D.media, D.homeRoutines, D.napTimer, D.homeStatus
+    ]);
+  }
+
   function paint() {
     if (!V.el) return;
     var el = V.el;
@@ -839,6 +850,7 @@
     bindTiles(rs);
     el.querySelector('.hc-media').innerHTML = media();
     renderPihole();
+    V.sig = signature();
   }
 
   // ------------------------------------------------------------ tile gestures
@@ -1115,12 +1127,17 @@
         el.addEventListener('click', onClick);
       }
       updateNote();
-      V.camAge = 0;
-      paint();
-      camTimer();
-      startPihole();
+      // Rebuild only when the data that paint() shows changed. A rebuild without
+      // changes (visible rerender or hidden prebuild) keeps the camera image, its age
+      // and the Pi-hole poll timer as they are.
+      if (V.sig !== signature()) {
+        V.camAge = 0;
+        paint();
+      }
+      if (!V.camTimer) camTimer();
+      if (!V.piholeTimer) startPihole();
     },
     resume: function () { camTimer(); startPihole(); },
-    hide: function () { clearInterval(V.camTimer); stopPihole(); }
+    hide: function () { clearInterval(V.camTimer); V.camTimer = null; stopPihole(); }
   });
 })();
