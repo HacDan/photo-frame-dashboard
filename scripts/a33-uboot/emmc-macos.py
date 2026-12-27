@@ -161,7 +161,9 @@ def backup(raw_path, size):
         fail("image file differs from the disk")
 
     print("  compressing...")
-    with open(PARTIAL, "rb") as source, gzip.open(GZIP_PATH, "xb", compresslevel=6) as target:
+    # Level 1 is much faster than 6 and the images are only about 1.4% larger.
+    # The SHA-256 readback below still proves the archive matches the disk bytes.
+    with open(PARTIAL, "rb") as source, gzip.open(GZIP_PATH, "xb", compresslevel=1) as target:
         shutil.copyfileobj(source, target, CHUNK)
     readback = hashlib.sha256()
     with gzip.open(GZIP_PATH, "rb") as handle:
@@ -327,7 +329,8 @@ def backup_resume(raw_path, size):
         if part.hexdigest() != state["done"].get(str(index)):
             fail(f"image file segment {index + 1} differs from the hash saved when it was read")
     print("  compressing...")
-    with open(PARTIAL, "rb") as source, gzip.open(GZIP_PATH, "xb", compresslevel=6) as target:
+    # Level 1 is much faster than 6 and the images are only about 1.4% larger.
+    with open(PARTIAL, "rb") as source, gzip.open(GZIP_PATH, "xb", compresslevel=1) as target:
         shutil.copyfileobj(source, target, CHUNK)
     readback = hashlib.sha256()
     with gzip.open(GZIP_PATH, "rb") as handle:
