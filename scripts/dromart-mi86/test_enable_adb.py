@@ -236,23 +236,23 @@ class EnableAdbTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, box.log)
                 self.assertIn("Base64 implementation: " + tool, box.log)
 
-    def test_post_mutation_failures_restore_all_three_key_baselines(self) -> None:
-        failures = {
-            "replace_before": "key replacement failed",
-            "replace_after": "key replacement failed",
-            "set_service.adb.tcp.port": "cannot set service port",
-            "set_persist.adb.tcp.port": "cannot set persistent port",
-            "stop_adbd": "cannot stop adbd",
-            "start_adbd": "cannot start adbd",
-            "adbd_start_timeout": "adbd did not start",
-            "key_readback": "installed key bytes differ",
-            "metadata_readback": "installed key metadata differs",
-            "property_readback": "persistent port verification failed",
-            "listener": "TCP 5555 did not enter LISTEN state",
-        }
-        key_faults = ("replace_before", "replace_after", "key_readback", "metadata_readback")
-        cases = [(baseline, fault) for baseline in ("absent", "empty", "present") for fault in key_faults]
-        cases += [("present", fault) for fault in failures if fault not in key_faults]
+    POST_MUTATION_FAILURES = {
+        "replace_before": "key replacement failed",
+        "replace_after": "key replacement failed",
+        "set_service.adb.tcp.port": "cannot set service port",
+        "set_persist.adb.tcp.port": "cannot set persistent port",
+        "stop_adbd": "cannot stop adbd",
+        "start_adbd": "cannot start adbd",
+        "adbd_start_timeout": "adbd did not start",
+        "key_readback": "installed key bytes differ",
+        "metadata_readback": "installed key metadata differs",
+        "property_readback": "persistent port verification failed",
+        "listener": "TCP 5555 did not enter LISTEN state",
+    }
+    KEY_FAULTS = ("replace_before", "replace_after", "key_readback", "metadata_readback")
+
+    def check_post_mutation_cases(self, cases) -> None:
+        failures = self.POST_MUTATION_FAILURES
         boxes = [self.sandbox(baseline, (fault,)) for baseline, fault in cases]
         for (baseline, fault), box, result in zip(cases, boxes, self.run_boxes(boxes)):
             with self.subTest(baseline=baseline, fault=fault):
@@ -262,6 +262,19 @@ class EnableAdbTests(unittest.TestCase):
                 self.assertIn("ROLLBACK: verified", box.log)
                 self.assertNotIn("ROLLBACK FAILED", box.log)
                 self.assert_unchanged(box)
+
+    def test_post_mutation_absent_restores_key_baseline(self) -> None:
+        self.check_post_mutation_cases([("absent", fault) for fault in self.KEY_FAULTS])
+
+    def test_post_mutation_empty_restores_key_baseline(self) -> None:
+        self.check_post_mutation_cases([("empty", fault) for fault in self.KEY_FAULTS])
+
+    def test_post_mutation_present_restores_key_baseline(self) -> None:
+        self.check_post_mutation_cases([("present", fault) for fault in self.KEY_FAULTS])
+
+    def test_post_mutation_other_faults_restore_key_baseline(self) -> None:
+        other_faults = [fault for fault in self.POST_MUTATION_FAILURES if fault not in self.KEY_FAULTS]
+        self.check_post_mutation_cases([("present", fault) for fault in other_faults])
 
     def test_rollback_restores_original_stopped_daemon(self) -> None:
         box = self.sandbox(faults=("key_readback",))
