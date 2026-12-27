@@ -9,13 +9,10 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 
-def mock_command():
-    path = Path(os.environ["MOCK_STATE"])
-    state = json.loads(path.read_text())
-    tool = Path(sys.argv[0]).name
-    args = sys.argv[1:]
+def handle_mock(state, tool, args):
     rc, output = 0, ""
     if tool == "mockctl":
         if args[0] == "checkpoint":
@@ -96,13 +93,33 @@ def mock_command():
                     del table[name]
             else:
                 raise AssertionError(f"Unexpected mock command: {args}")
-    path.write_text(json.dumps(state))
-    sys.stdout.write(output)
-    sys.exit(rc)
+    return rc, output
 
 
-if Path(sys.argv[0]).name in ("iptables", "ip6tables", "log", "mockctl"):
-    mock_command()
+def mock_server():
+    """Serve mock commands for one shell run, then exit when the parent closes it."""
+    state_path = Path(os.environ["MOCK_STATE"])
+    request_path = Path(os.environ["MOCK_REQUEST"])
+    signal_fifo = os.environ["MOCK_SIGNAL"]
+    response_fifo = os.environ["MOCK_RESPONSE"]
+    rc_fifo = os.environ["MOCK_RC"]
+    state = json.loads(state_path.read_text())
+    Path(os.environ["MOCK_READY"]).write_text("ready")
+    while True:
+        with open(signal_fifo, "r") as signal:
+            if not signal.read(1):
+                continue
+        lines = request_path.read_text().splitlines()
+        rc, output = handle_mock(state, lines[0], lines[1:])
+        state_path.write_text(json.dumps(state))
+        with open(response_fifo, "w") as response:
+            response.write(output)
+        with open(rc_fifo, "w") as rc_file:
+            rc_file.write(f"{rc}\n")
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--mock-server":
+    mock_server()
 
 import ipaddress
 import shlex
@@ -110,6 +127,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 def decision(table, chain, packet):
     """Independent tiny packet interpreter for the rules emitted by the helper."""
@@ -145,8 +163,20 @@ class FirewallTest(unittest.TestCase):
     def run_shell(self, commands, *, extra=None, config=None):
         with tempfile.TemporaryDirectory(prefix="frame-firewall-test-") as temp:
             directory = Path(temp)
+            request_path = directory / "request"
+            for name in ("signal", "response", "rc"):
+                os.mkfifo(directory / name)
             for tool in ("iptables", "ip6tables", "log", "mockctl"):
-                (directory / tool).symlink_to(Path(__file__).resolve())
+                wrapper = directory / tool
+                wrapper.write_text(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' '{tool}' \"$@\" > \"$MOCK_REQUEST\"\n"
+                    "printf x > \"$MOCK_SIGNAL\"\n"
+                    "cat \"$MOCK_RESPONSE\"\n"
+                    "IFS= read -r rc < \"$MOCK_RC\" || rc=1\n"
+                    "exit \"$rc\"\n"
+                )
+                wrapper.chmod(0o755)
             table = {"INPUT": [["-j", "ANDROID_IN"]], "OUTPUT": [["-j", "ANDROID_OUT"]],
                      "ANDROID_IN": [["-j", "RETURN"]], "ANDROID_OUT": [["-j", "RETURN"]]}
             initial = {"tables": {"iptables": table, "ip6tables": table}, "trace": [],
@@ -154,13 +184,34 @@ class FirewallTest(unittest.TestCase):
             initial.update(extra or {})
             state_path = directory / "state.json"
             state_path.write_text(json.dumps(initial))
-            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MOCK_STATE=str(state_path))
+            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MOCK_STATE=str(state_path),
+                       MOCK_REQUEST=str(request_path), MOCK_SIGNAL=str(directory / "signal"),
+                       MOCK_RESPONSE=str(directory / "response"), MOCK_RC=str(directory / "rc"),
+                       MOCK_READY=str(directory / "ready"))
             env.update(FIREWALL_ALLOW="192.0.2.10:8080 198.51.100.10:443", FIREWALL_DNS="192.0.2.53",
                        ADB_ALLOW="192.0.2.0/24")
             env.update(config or {})
             helper = Path(__file__).parent / "device/frame-firewall.sh"
-            result = subprocess.run(["bash", "-u", "-c", f". {shlex.quote(str(helper))}\n{commands}"],
-                                    env=env, text=True, capture_output=True, timeout=30)
+            server = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--mock-server"],
+                                      env=env)
+            for _ in range(100):
+                if (directory / "ready").exists() or server.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if not (directory / "ready").exists():
+                server.kill()
+                server.wait()
+                self.fail("mock server failed to start")
+            try:
+                result = subprocess.run(["bash", "-u", "-c", f". {shlex.quote(str(helper))}\n{commands}"],
+                                        env=env, text=True, capture_output=True, timeout=90)
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             state = json.loads(state_path.read_text())
             self.assertEqual(state["unsafe_flush"], [], "An active/referenced chain was flushed")
@@ -211,41 +262,81 @@ class FirewallTest(unittest.TestCase):
                 self.assertEqual(state["trace"], [])
 
     def test_missing_family_or_state_support_preserves_rules(self):
-        for option in ("missing6", "no_state"):
-            with self.subTest(option=option):
-                state = self.run_shell("mockctl checkpoint\nif frame_firewall; then exit 1; fi", extra={option: True})
-                self.assert_prior_preserved(state)
-                self.assertEqual(state["tables"], state["prior"])
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [(option, workers.submit(
+                self.run_shell, "mockctl checkpoint\nif frame_firewall; then exit 1; fi",
+                extra={option: True})) for option in ("missing6", "no_state")]
+            for option, future in futures:
+                with self.subTest(option=option):
+                    state = future.result()
+                    self.assert_prior_preserved(state)
+                    self.assertEqual(state["tables"], state["prior"])
 
-    def test_replacement_and_every_activation_failure(self):
-        # Find real command boundaries in a successful second generation; fail each operation
-        # kind/stage (creation, rule append/check, snapshot, four inserts, post-insert verification).
-        baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
-        trace = baseline["trace"]
+    @staticmethod
+    def replacement_probe_groups(trace):
         first_insert = next(i for i, cmd in enumerate(trace) if cmd[1] == "-I")
         # Activation is exactly four inserts followed by four hook/body check pairs.
         # Reads in old-generation cleanup are deliberately non-fatal once the new policy verifies.
         activation_end = first_insert + 4 + 8
-        probes = set(range(4))  # initial family/builtin reads
-        probes.update(i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] in ("-N", "-I"))
-        # Exercise partial rule population and read-back failure in each family.
-        for tool in ("iptables", "ip6tables"):
-            for op in ("-A", "-C"):
-                probes.add(next(i for i, cmd in enumerate(trace) if cmd[:2] == [tool, op]))
-        probes.update(i for i in range(first_insert, activation_end) if trace[i][1] == "-S")
-        probes.update(i for i in range(first_insert - 4, first_insert))  # staged snapshots
-        # Each probe uses its own temporary filesystem and doubles; run four at a time to keep
-        # this failure matrix quick without sharing shell state or touching a host firewall.
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=4) as workers:
+        return {
+            "initial_reads": list(range(4)),
+            "chain_creation": [i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] == "-N"],
+            "append_check": [next(i for i, cmd in enumerate(trace) if cmd[:2] == [tool, op])
+                             for tool in ("iptables", "ip6tables") for op in ("-A", "-C")],
+            # Staged snapshots share one cleanup path per family; keep one per family.
+            "snapshots": [next(i for i in range(first_insert - 4, first_insert) if trace[i][0] == tool)
+                          for tool in ("iptables", "ip6tables")],
+            "inserts": [i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] == "-I"],
+            "ipv4_readback": [i for i in range(first_insert, activation_end)
+                              if trace[i][1] == "-S" and trace[i][0] == "iptables"],
+            "ipv6_readback": [i for i in range(first_insert, activation_end)
+                              if trace[i][1] == "-S" and trace[i][0] == "ip6tables"],
+        }
+
+    def check_replacement_probes(self, group):
+        # Find real command boundaries in a successful second generation, then fail one
+        # operation kind/stage in this group. Each probe uses its own temporary filesystem
+        # and doubles; cases run in parallel without sharing shell state or touching a host firewall.
+        baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
+        trace = baseline["trace"]
+        probes = self.replacement_probe_groups(trace)[group]
+        # Start each probe from the installed policy so it only runs the failing
+        # replacement and rollback, not an extra successful generation first.
+        seed = {"tables": baseline["tables"]}
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as workers:
             futures = {index: workers.submit(
-                self.run_shell, f"frame_firewall || exit 1\nmockctl checkpoint\nmockctl arm {index + 1}\n"
-                "if frame_firewall; then exit 1; fi\nframe_firewall_healthy") for index in sorted(probes)}
+                self.run_shell, f"mockctl checkpoint\nmockctl arm {index + 1}\n"
+                "if frame_firewall; then exit 1; fi",
+                extra=seed) for index in sorted(probes)}
             for index, future in futures.items():
                 with self.subTest(command=trace[index], index=index + 1):
                     state = future.result()
                     self.assert_prior_preserved(state)
                     self.assertEqual(state["tables"], state["prior"], "rollback left candidate chains/hooks")
+
+    def test_replacement_initial_read_failures(self):
+        self.check_replacement_probes("initial_reads")
+
+    def test_replacement_chain_creation_failures(self):
+        self.check_replacement_probes("chain_creation")
+
+    def test_replacement_append_and_check_failures(self):
+        self.check_replacement_probes("append_check")
+
+    def test_replacement_snapshot_failures(self):
+        self.check_replacement_probes("snapshots")
+
+    def test_replacement_activation_insert_failures(self):
+        self.check_replacement_probes("inserts")
+
+    def test_replacement_ipv4_readback_failures(self):
+        self.check_replacement_probes("ipv4_readback")
+
+    def test_replacement_ipv6_readback_failures(self):
+        self.check_replacement_probes("ipv6_readback")
+
+    def test_replacement_normal_policy_preserves_android_rules(self):
+        baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
         # Normal replacement has one pair per family; Android's original rules survive intact.
         for tool, table in baseline["tables"].items():
             self.assertEqual(len(table), 6)
@@ -273,18 +364,26 @@ class FirewallTest(unittest.TestCase):
         baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall")
         # The first cleanup read immediately precedes its first deletion.
         cleanup_read = next(i for i, cmd in enumerate(baseline["trace"]) if cmd[1] == "-D")
-        for fail in ("mockctl block-delete", f"mockctl arm {cleanup_read}"):
-            with self.subTest(fail=fail):
-                state = self.run_shell(f"frame_firewall || exit 1\nmockctl checkpoint\n{fail}\n"
-                                       "frame_firewall && frame_firewall_healthy")
-                self.assertTrue(any("old IPv4 cleanup incomplete" in line for line in state["logs"]))
-                self.assertEqual(len(state["tables"]["iptables"]["INPUT"]), 3)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [(fail, workers.submit(
+                self.run_shell, f"frame_firewall || exit 1\nmockctl checkpoint\n{fail}\n"
+                "frame_firewall && frame_firewall_healthy"))
+                for fail in ("mockctl block-delete", f"mockctl arm {cleanup_read}")]
+            for fail, future in futures:
+                with self.subTest(fail=fail):
+                    state = future.result()
+                    self.assertTrue(any("old IPv4 cleanup incomplete" in line for line in state["logs"]))
+                    self.assertEqual(len(state["tables"]["iptables"]["INPUT"]), 3)
 
     def test_detects_and_repairs_input_body_and_precedence_changes(self):
-        for damage in ("input", "body", "precedence"):
-            with self.subTest(damage=damage):
-                self.run_shell(f"frame_firewall || exit 1\nmockctl damage {damage}\n"
-                               "if frame_firewall_healthy; then exit 1; fi\nframe_firewall && frame_firewall_healthy")
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            futures = [(damage, workers.submit(
+                self.run_shell, f"frame_firewall || exit 1\nmockctl damage {damage}\n"
+                "if frame_firewall_healthy; then exit 1; fi\nframe_firewall && frame_firewall_healthy"))
+                for damage in ("input", "body", "precedence")]
+            for damage, future in futures:
+                with self.subTest(damage=damage):
+                    future.result()
 
     def test_installer_rejects_bad_settings_and_network_adb_before_writes(self):
         source = Path(__file__).parent

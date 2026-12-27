@@ -210,7 +210,16 @@ sys.exit(rc)
 """
 
 
-class GeneratedScriptTests(DataPatchTests):
+class GeneratedScriptTests(unittest.TestCase):
+    # Reuse the fixture helpers without inheriting the tests (which would rerun them).
+    setUp = DataPatchTests.setUp
+    run_prepare = DataPatchTests.run_prepare
+    scripts = DataPatchTests.scripts
+    disk = DataPatchTests.disk
+    verify = DataPatchTests.verify
+    verify_fails = DataPatchTests.verify_fails
+    edit_plan = DataPatchTests.edit_plan
+
     def execute(self, *, restore=False, partial=False, fail=None, corrupt_read=None,
                 unexpected=False, stale_flags=False, nulldev=None):
         # Use two real planner ranges/payloads, but no device files.
@@ -257,17 +266,22 @@ class GeneratedScriptTests(DataPatchTests):
                 self.assertEqual(bytes.fromhex(got['disk'])[START*SECTOR:],expected)
                 self.assertEqual(got['writes'],[w['sector'] for w in plan['writes'][1 if partial else 0:]])
 
-    def test_every_successful_device_or_payload_command_can_fail_closed(self):
-        for restore in (False, True):
-            baseline,_=self.execute(restore=restore)
-            for index,(event,status) in enumerate(zip(baseline['events'],baseline['statuses']),1):
-                if status or event[0]=='ums': continue
-                with self.subTest(restore=restore,failed=event,index=index):
-                    got,_=self.execute(restore=restore,fail=index,stale_flags=True)
-                    # Even when UMS returns, a failure cannot fall through into later writes.
-                    self.assertFalse(any(e[:2]==['mmc','write'] for e in got['events'][index:]))
-                    if not any(e[:2]==['mmc','write'] for e in baseline['events'][:index-1]):
-                        self.assertEqual(got['writes'],[])
+    def check_fail_closed_commands(self, restore):
+        baseline,_=self.execute(restore=restore)
+        for index,(event,status) in enumerate(zip(baseline['events'],baseline['statuses']),1):
+            if status or event[0]=='ums': continue
+            with self.subTest(restore=restore,failed=event,index=index):
+                got,_=self.execute(restore=restore,fail=index,stale_flags=True)
+                # Even when UMS returns, a failure cannot fall through into later writes.
+                self.assertFalse(any(e[:2]==['mmc','write'] for e in got['events'][index:]))
+                if not any(e[:2]==['mmc','write'] for e in baseline['events'][:index-1]):
+                    self.assertEqual(got['writes'],[])
+
+    def test_install_commands_fail_closed(self):
+        self.check_fail_closed_commands(False)
+
+    def test_restore_commands_fail_closed(self):
+        self.check_fail_closed_commands(True)
 
     def test_readback_mismatch_stops_before_next_range(self):
         for restore in (False,True):
