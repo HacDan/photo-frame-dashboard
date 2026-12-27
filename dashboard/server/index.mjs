@@ -21,9 +21,69 @@ const ENV_FILE = join(ROOT, '.env');
 const PHOTO_CACHE_DIR = join(tmpdir(), 'homehq-photo-cache');
 const PHOTO_BIG = { w: 1280, h: 800 };
 const PHOTO_SMALL = { w: 640, h: 400 };
+// Keep the converted photo cache bounded. Docker mounts /tmp as tmpfs (RAM), and the
+// Proxmox LXC has a small disk. The newest files win; older ones are fetched again on demand.
+const PHOTO_CACHE_MAX_BYTES = Math.max(1024 * 1024,
+  Math.round((Number(process.env.HOMEHQ_PHOTO_CACHE_MB) || 64) * 1024 * 1024));
+const PHOTO_TMP_MAX_AGE_MS = 10 * 60 * 1000;
+let photoPruneTimer = null;
+let photoPruneRunning = false;
+let photoPruneAgain = false;
 await mkdir(PHOTO_CACHE_DIR, { recursive: true }).catch((error) => {
   console.warn('[home] Photo cache dir: ' + error.message);
 });
+
+async function prunePhotoCache() {
+  if (photoPruneRunning) {
+    photoPruneAgain = true;
+    return;
+  }
+  photoPruneRunning = true;
+  try {
+    const entries = await readdir(PHOTO_CACHE_DIR, { withFileTypes: true }).catch(() => []);
+    const now = Date.now();
+    const files = [];
+    let total = 0;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const full = join(PHOTO_CACHE_DIR, entry.name);
+      let info;
+      try { info = await stat(full); } catch { continue; }
+      if (!info.isFile()) continue;
+      if (entry.name.endsWith('.tmp')) {
+        // A crash or kill during a write can leave a temp file behind.
+        if (now - info.mtimeMs > PHOTO_TMP_MAX_AGE_MS) await rm(full, { force: true }).catch(() => {});
+        continue;
+      }
+      files.push({ full, size: info.size, mtimeMs: info.mtimeMs });
+      total += info.size;
+    }
+    if (total <= PHOTO_CACHE_MAX_BYTES) return;
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const file of files) {
+      if (total <= PHOTO_CACHE_MAX_BYTES) break;
+      await rm(file.full, { force: true }).catch(() => {});
+      total -= file.size;
+    }
+  } finally {
+    photoPruneRunning = false;
+    if (photoPruneAgain) {
+      photoPruneAgain = false;
+      schedulePhotoPrune();
+    }
+  }
+}
+
+function schedulePhotoPrune() {
+  if (photoPruneTimer) return;
+  photoPruneTimer = setTimeout(() => {
+    photoPruneTimer = null;
+    prunePhotoCache().catch((error) => console.warn('[home] Photo cache prune: ' + error.message));
+  }, 30 * 1000);
+  if (photoPruneTimer.unref) photoPruneTimer.unref();
+}
+
+prunePhotoCache().catch((error) => console.warn('[home] Photo cache prune: ' + error.message));
 
 // The frame screen is 1280x800. Shrink every live picture that is larger, and keep the
 // result in the temp cache so each picture is converted only once. ImageMagick's `convert` reads
@@ -86,6 +146,7 @@ async function writeCachedPhoto(file, body) {
   try {
     await writeFile(tmp, body);
     await rename(tmp, file);
+    schedulePhotoPrune();
   } catch (error) {
     await rm(tmp, { force: true }).catch(() => {});
     console.warn('[home] Photo cache write: ' + error.message);
