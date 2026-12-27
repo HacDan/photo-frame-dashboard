@@ -1123,8 +1123,12 @@ function mediaPlayerView(state) {
   const source = attrs.source || '';
   const sources = mediaSourceList(attrs.source_list);
   const artKey = [title, artist, appName, source].filter(Boolean).join(' ');
-  const artwork = attrs.entity_picture
-    ? '/api/media/art?entity=' + encodeURIComponent(state.entity_id) + '&v=' + slug(artKey)
+  // The picture URL changes when the artwork changes even if the title stays the same.
+  const picture = typeof attrs.entity_picture === 'string' ? attrs.entity_picture : '';
+  const pictureKey = picture ? createHash('sha1').update(picture).digest('hex').slice(0, 8) : '';
+  const artwork = picture
+    ? '/api/media/art?entity=' + encodeURIComponent(state.entity_id) + '&v=' +
+      slug(artKey) + (pictureKey ? '-' + pictureKey : '')
     : '';
   const volumeRaw = attrs.volume_level == null ? null : Number(attrs.volume_level);
   return {
@@ -1378,6 +1382,8 @@ async function haImage(path) {
   };
 }
 
+// A small bounded cache covers multiple screens and full page reloads; the browser
+// cache (via the v= URL key) covers rerenders of the same page.
 async function mediaArtwork(entityId) {
   if (!allowedMediaIds().includes(entityId)) throw badRequest('Unknown media player');
   const state = await ha('/api/states/' + encodeURIComponent(entityId));
@@ -1387,6 +1393,10 @@ async function mediaArtwork(entityId) {
   }
   return haImage(picture);
 }
+
+const MEDIA_ART_TTL_MS = 10 * 60 * 1000;
+const MEDIA_ART_MAX = 16;
+const mediaArtCache = new Map();
 
 // ---------------------------------------------------------------- home controls
 // The Home tab follows the Home 2.0 dashboard. These defaults match that dashboard;
@@ -3675,11 +3685,28 @@ const server = createServer(async (req, res) => {
       return;
     }
     try {
-      const image = await mediaArtwork(String(url.searchParams.get('entity') || ''));
+      const entityId = String(url.searchParams.get('entity') || '');
+      const version = String(url.searchParams.get('v') || '').slice(0, 96);
+      const cacheKey = version ? entityId + '|' + version : '';
+      let image = null;
+      const cached = cacheKey ? mediaArtCache.get(cacheKey) : null;
+      if (cached && Date.now() - cached.at < MEDIA_ART_TTL_MS) {
+        image = cached.image;
+        mediaArtCache.delete(cacheKey);
+        mediaArtCache.set(cacheKey, cached);
+      } else {
+        image = await mediaArtwork(entityId);
+        if (cacheKey) {
+          mediaArtCache.set(cacheKey, { at: Date.now(), image });
+          if (mediaArtCache.size > MEDIA_ART_MAX) {
+            mediaArtCache.delete(mediaArtCache.keys().next().value);
+          }
+        }
+      }
       res.writeHead(200, {
         'Content-Type': image.type,
         'Content-Length': image.body.length,
-        'Cache-Control': 'no-store',
+        'Cache-Control': version ? 'private, max-age=3600' : 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
       });
