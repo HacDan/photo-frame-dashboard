@@ -808,6 +808,17 @@
     App.emit('data');
   }
 
+  // An active nap timer's `remaining` is recomputed from the clock on every snapshot,
+  // but the label counts down from `endsAt`; leave that volatile field out.
+  function napSignature() {
+    var n = D.napTimer;
+    if (!n) return null;
+    if (n.state === 'active' && n.endsAt) {
+      return { entity_id: n.entity_id, script: n.script, state: n.state, endsAt: n.endsAt, duration: n.duration };
+    }
+    return n;
+  }
+
   // What paint() shows. A snapshot update (for example weather or a person arriving)
   // that leaves all of this the same must not rebuild the page or refresh the camera.
   function signature() {
@@ -815,7 +826,7 @@
       D.controlLive ? 1 : 0, D.camerasLive ? 1 : 0, D.mediaLive ? 1 : 0,
       (D.live && D.live.source) || '',
       D.devices, D.rooms, D.cameras || [], D.house, D.safety, D.alarm, D.frontDoor,
-      D.media, D.homeRoutines, D.napTimer, D.homeStatus
+      D.media, D.homeRoutines, napSignature(), D.homeStatus
     ]);
   }
 
@@ -1134,8 +1145,12 @@
         V.camAge = 0;
         paint();
       }
-      if (!V.camTimer) camTimer();
-      if (!V.piholeTimer) startPihole();
+      // A hidden prebuild calls show() and then hide(). Start timers only when Control
+      // is actually on screen, so a prebuild cannot fetch Pi-hole or refresh the camera.
+      if (App.current === 'control') {
+        if (!V.camTimer) camTimer();
+        if (!V.piholeTimer) startPihole();
+      }
     },
     resume: function () { camTimer(); startPihole(); },
     hide: function () { clearInterval(V.camTimer); V.camTimer = null; stopPihole(); }
