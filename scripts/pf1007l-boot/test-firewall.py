@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 
 def handle_mock(state, tool, args):
@@ -95,15 +96,6 @@ def handle_mock(state, tool, args):
     return rc, output
 
 
-def mock_command():
-    path = Path(os.environ["MOCK_STATE"])
-    state = json.loads(path.read_text())
-    rc, output = handle_mock(state, Path(sys.argv[0]).name, sys.argv[1:])
-    path.write_text(json.dumps(state))
-    sys.stdout.write(output)
-    sys.exit(rc)
-
-
 def mock_server():
     """Serve mock commands for one shell run, then exit when the parent closes it."""
     state_path = Path(os.environ["MOCK_STATE"])
@@ -112,6 +104,7 @@ def mock_server():
     response_fifo = os.environ["MOCK_RESPONSE"]
     rc_fifo = os.environ["MOCK_RC"]
     state = json.loads(state_path.read_text())
+    Path(os.environ["MOCK_READY"]).write_text("ready")
     while True:
         with open(signal_fifo, "r") as signal:
             if not signal.read(1):
@@ -125,8 +118,6 @@ def mock_server():
             rc_file.write(f"{rc}\n")
 
 
-if Path(sys.argv[0]).name in ("iptables", "ip6tables", "log", "mockctl"):
-    mock_command()
 if len(sys.argv) > 1 and sys.argv[1] == "--mock-server":
     mock_server()
 
@@ -195,13 +186,22 @@ class FirewallTest(unittest.TestCase):
             state_path.write_text(json.dumps(initial))
             env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MOCK_STATE=str(state_path),
                        MOCK_REQUEST=str(request_path), MOCK_SIGNAL=str(directory / "signal"),
-                       MOCK_RESPONSE=str(directory / "response"), MOCK_RC=str(directory / "rc"))
+                       MOCK_RESPONSE=str(directory / "response"), MOCK_RC=str(directory / "rc"),
+                       MOCK_READY=str(directory / "ready"))
             env.update(FIREWALL_ALLOW="192.0.2.10:8080 198.51.100.10:443", FIREWALL_DNS="192.0.2.53",
                        ADB_ALLOW="192.0.2.0/24")
             env.update(config or {})
             helper = Path(__file__).parent / "device/frame-firewall.sh"
             server = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--mock-server"],
                                       env=env)
+            for _ in range(100):
+                if (directory / "ready").exists() or server.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if not (directory / "ready").exists():
+                server.kill()
+                server.wait()
+                self.fail("mock server failed to start")
             try:
                 result = subprocess.run(["bash", "-u", "-c", f". {shlex.quote(str(helper))}\n{commands}"],
                                         env=env, text=True, capture_output=True, timeout=90)

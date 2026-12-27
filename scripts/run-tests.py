@@ -24,8 +24,9 @@ SLOW_FIRST = (
     "scripts/aimor-network-adb/test-macos-redirect.py",
 )
 
-# Measured isolated CI durations (seconds) for balancing shards. Unknown units
-# get DEFAULT_SHARD_WEIGHT; update heavy entries when tests change.
+# Approximate durations (seconds) for balancing shards, from CI timings or
+# local estimates. Unknown units get DEFAULT_SHARD_WEIGHT; update heavy entries
+# when tests change.
 SHARD_WEIGHTS = {
     "dashboard/kiosk/test-lifecycle.py": 2.8,
     "dashboard/kiosk/test-navigation.py": 1.3,
