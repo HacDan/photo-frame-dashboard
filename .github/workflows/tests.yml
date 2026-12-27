@@ -10,8 +10,13 @@ permissions:
 
 jobs:
   host-tests:
+    name: host-tests (${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,5 +26,5 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Run host tests
-        run: python3 scripts/run-tests.py --jobs 4
+      - name: Run host test shard
+        run: python3 scripts/run-tests.py --shard ${{ matrix.shard }}/12
