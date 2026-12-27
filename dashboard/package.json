@@ -16,7 +16,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "vite build && wrangler deploy",
-    "deploy:proxmox": "bash deploy/proxmox/deploy-proxmox.sh"
+    "deploy:proxmox": "bash deploy/proxmox/deploy-proxmox.sh",
+    "check": "node scripts/check.mjs"
   },
   "devDependencies": {
     "vite": "^8.3.1",
