@@ -3,59 +3,97 @@
 Each piece covers the whole image: DONT_CARE for regions owned by other pieces.
 Zero-filled 4K blocks are emitted as FILL chunks; others as RAW.
 usage: mksparse.py raw.img out_prefix [max_bytes=33554432]"""
-import struct, sys
+import os, struct, sys
 BLK = 4096
 MAGIC, MAJ, MIN, FHDR, CHDR = 0xED26FF3A, 1, 0, 28, 12
 RAW, FILL, DONT_CARE = 0xCAC1, 0xCAC2, 0xCAC3
+READ_CHUNK = 4 << 20
+ZERO_BLOCK = b'\0' * BLK
 
 FORCE_RAW = False
-def runs(data):
-    """Yield (kind, start_blk, nblks) where kind is 'raw' or 'zero'."""
-    n = len(data) // BLK; i = 0
-    while i < n:
-        z = (not FORCE_RAW) and data[i*BLK:(i+1)*BLK].count(0) == BLK
-        j = i
-        while j < n and ((not FORCE_RAW) and data[j*BLK:(j+1)*BLK].count(0) == BLK) == z: j += 1
-        yield ('zero' if z else 'raw', i, j - i); i = j
 
-def piece(total_blks, chunks):
-    body = b''
-    for kind, start, n, payload in chunks:
-        if kind == 'dc':   body += struct.pack('<HHII', DONT_CARE, 0, n, CHDR)
-        elif kind == 'zero': body += struct.pack('<HHII', FILL, 0, n, CHDR + 4) + b'\0\0\0\0'
-        else:              body += struct.pack('<HHII', RAW, 0, n, CHDR + len(payload)) + payload
-    hdr = struct.pack('<IHHHHIIII', MAGIC, MAJ, MIN, FHDR, CHDR, BLK, total_blks, len(chunks), 0)
-    return hdr + body
+def runs(f, total_blks):
+    """Yield (kind, start_blk, nblks) while reading the file in chunks; kind is 'raw' or 'zero'."""
+    if FORCE_RAW:
+        if total_blks: yield ('raw', 0, total_blks)
+        return
+    kind, start, pos = None, 0, 0
+    remaining = total_blks * BLK
+    while remaining:
+        buf = f.read(min(READ_CHUNK, remaining))
+        assert buf and len(buf) % BLK == 0, "image size must be a multiple of 4096"
+        remaining -= len(buf)
+        nblk = len(buf) // BLK
+        if buf.count(0) == len(buf):
+            if kind != 'zero':
+                if kind is not None: yield (kind, start, pos - start)
+                kind, start = 'zero', pos
+            pos += nblk
+            continue
+        for i in range(nblk):
+            k = 'zero' if buf[i*BLK:(i+1)*BLK] == ZERO_BLOCK else 'raw'
+            if k != kind:
+                if kind is not None: yield (kind, start, pos - start)
+                kind, start = k, pos
+            pos += 1
+    if kind is not None: yield (kind, start, pos - start)
+
+def write_piece(path, src, total_blks, chunks, maxb):
+    size = FHDR
+    for kind, _start, n in chunks:
+        if kind == 'dc': size += CHDR
+        elif kind == 'zero': size += CHDR + 4
+        else: size += CHDR + n * BLK
+    assert size <= maxb, (size, maxb)
+    with open(path, 'wb') as out:
+        out.write(struct.pack('<IHHHHIIII', MAGIC, MAJ, MIN, FHDR, CHDR, BLK, total_blks, len(chunks), 0))
+        for kind, start, n in chunks:
+            if kind == 'dc':
+                out.write(struct.pack('<HHII', DONT_CARE, 0, n, CHDR))
+            elif kind == 'zero':
+                out.write(struct.pack('<HHII', FILL, 0, n, CHDR + 4) + b'\0\0\0\0')
+            else:
+                out.write(struct.pack('<HHII', RAW, 0, n, CHDR + n * BLK))
+                src.seek(start * BLK)
+                remaining = n * BLK
+                while remaining:
+                    buf = src.read(min(remaining, 1 << 20))
+                    assert buf
+                    out.write(buf)
+                    remaining -= len(buf)
 
 def main(src, prefix, maxb=32*1024*1024):
-    data = open(src, 'rb').read()
-    assert len(data) % BLK == 0, "image size must be a multiple of 4096"
-    total = len(data) // BLK
+    assert os.path.getsize(src) % BLK == 0, "image size must be a multiple of 4096"
+    total = os.path.getsize(src) // BLK
     budget = maxb - FHDR - 64  # leave room for trailing DONT_CARE
-    pieces, cur, cur_size, pos = [], [], FHDR, 0
+    count = 0
+    cur, cur_size = [], FHDR
     def flush(end_blk):
-        nonlocal cur, cur_size
+        nonlocal cur, cur_size, count
         if cur:
-            if end_blk < total: cur.append(('dc', end_blk, total - end_blk, b''))
-            pieces.append(piece(total, cur))
-        cur, cur_size = [], FHDR
-    for kind, start, n in runs(data):
-        while n:
-            if not cur and start > 0: cur.append(('dc', 0, start, b'')); cur_size += CHDR
-            if kind == 'zero':
-                cur.append(('zero', start, n, b'')); cur_size += CHDR + 4; start += n; n = 0
-            else:
-                room = (budget - cur_size - CHDR) // BLK
-                if room <= 0: flush(start); continue
-                take = min(n, room)
-                cur.append(('raw', start, take, data[start*BLK:(start+take)*BLK]))
-                cur_size += CHDR + take*BLK; start += take; n -= take
-                if n: flush(start)
-    flush(total)
-    for k, p in enumerate(pieces):
-        assert len(p) <= maxb
-        open(f'{prefix}.{k:03d}.simg', 'wb').write(p)
-    print(f'{len(pieces)} piece(s), total_blks={total}')
+            if end_blk < total: cur.append(('dc', end_blk, total - end_blk))
+            write_piece(f'{prefix}.{count:03d}.simg', payload, total, cur, maxb)
+            count += 1
+            cur, cur_size = [], FHDR
+    # runs() reads the scan handle sequentially; write_piece() seeks its own handle for the
+    # RAW bytes, so the two positions never interfere.
+    with open(src, 'rb') as f, open(src, 'rb') as payload:
+        for kind, start, n in runs(f, total):
+            while n:
+                if not cur and start > 0: cur.append(('dc', 0, start)); cur_size += CHDR
+                if kind == 'zero':
+                    cur.append(('zero', start, n)); cur_size += CHDR + 4; start += n; n = 0
+                else:
+                    room = (budget - cur_size - CHDR) // BLK
+                    if room <= 0: flush(start); continue
+                    take = min(n, room)
+                    cur.append(('raw', start, take))
+                    cur_size += CHDR + take*BLK; start += take; n -= take
+                    if n: flush(start)
+        flush(total)
+    for k in range(count):
+        assert os.path.getsize(f'{prefix}.{k:03d}.simg') <= maxb
+    print(f'{count} piece(s), total_blks={total}')
 
 def unsparse_check(prefix, n, size):
     """Re-apply pieces onto a zero buffer (simulating flash) and return bytes."""
@@ -73,6 +111,5 @@ def unsparse_check(prefix, n, size):
     return bytes(out)
 
 if __name__ == '__main__':
-    import os
     FORCE_RAW = os.environ.get('FORCE_RAW') == '1'
     main(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 32*1024*1024)

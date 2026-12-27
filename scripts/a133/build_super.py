@@ -9,8 +9,11 @@ S = liblp.SECTOR
 ALIGN = 2048  # 1 MiB in sectors
 
 def main(factory, gsi, out):
-    fac = open(factory, 'rb').read()
-    g, prim, back = liblp.read_super_metadata(fac[:1 << 20])
+    # Only the metadata header is needed here. The factory image is often 2 GiB;
+    # shutil.copyfile below streams the rest to disk.
+    with open(factory, 'rb') as f:
+        head = f.read(1 << 20)
+    g, prim, back = liblp.read_super_metadata(head)
     base = liblp.parse_metadata(prim[1])          # slot 1 = original factory layout (no scratch)
     cur = liblp.parse_metadata(prim[0])           # slot 0 = current (with scratch)
     for name in ('vendor', 'product'):            # vendor/product must be identical in both
