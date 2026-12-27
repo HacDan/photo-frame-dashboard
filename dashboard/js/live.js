@@ -120,8 +120,7 @@ import { applyChores } from './chores-shared.js';
     D.liveState = D.live.source === 'live' ? 'live' : 'stale';
     document.documentElement.dataset.live = D.live.source;
 
-    App.emit('data');
-    if (App.current) App.rerender();
+    App.dataChanged(!!App.current);
     return true;
   }
 
@@ -408,8 +407,7 @@ import { applyChores } from './chores-shared.js';
         var next = mergeShopping(D.shopping, msg);
         if (next) {
           D.shopping = next;
-          App.emit('data');
-          if (App.mode === 'day' && App.current) App.rerender();
+          App.dataChanged(App.mode === 'day' && !!App.current);
         }
       } else schedule(0);
       return;
@@ -420,8 +418,7 @@ import { applyChores } from './chores-shared.js';
         var nextChores = applyChores(D.liveChores, msg);
         if (nextChores) {
           D.liveChores = nextChores;
-          App.emit('data');
-          if (App.mode === 'day' && App.current) App.rerender();
+          App.dataChanged(App.mode === 'day' && !!App.current);
         } else schedule(0);
       } else schedule(0);
       return;
