@@ -144,7 +144,7 @@ def assign_shards(units: list[dict], count: int) -> list[list[dict]]:
         shards[index].append(unit)
         loads[index] += unit_weight(unit)
     for shard in shards:
-        shard.sort(key=lambda item: item["label"])
+        shard.sort(key=lambda item: (-unit_weight(item), item["label"]))
     return shards
 
 

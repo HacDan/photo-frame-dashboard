@@ -250,10 +250,14 @@ class FirewallTest(unittest.TestCase):
         baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
         trace = baseline["trace"]
         probes = self.replacement_probe_groups(trace)[group]
+        # Start each probe from the installed policy so it only runs the failing
+        # replacement and rollback, not an extra successful generation first.
+        seed = {"tables": baseline["tables"]}
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as workers:
             futures = {index: workers.submit(
-                self.run_shell, f"frame_firewall || exit 1\nmockctl checkpoint\nmockctl arm {index + 1}\n"
-                "if frame_firewall; then exit 1; fi\nframe_firewall_healthy") for index in sorted(probes)}
+                self.run_shell, f"mockctl checkpoint\nmockctl arm {index + 1}\n"
+                "if frame_firewall; then exit 1; fi",
+                extra=seed) for index in sorted(probes)}
             for index, future in futures.items():
                 with self.subTest(command=trace[index], index=index + 1):
                     state = future.result()
