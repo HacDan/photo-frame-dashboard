@@ -28,3 +28,24 @@ jobs:
           java-version: "17"
       - name: Run host test shard
         run: python3 scripts/run-tests.py --shard ${{ matrix.shard }}/8 --jobs 4
+
+  dashboard:
+    name: dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Install dashboard dependencies
+        run: npm ci
+      - name: Check dashboard scripts
+        run: npm run check
+      - name: Build dashboard
+        run: npm run build
