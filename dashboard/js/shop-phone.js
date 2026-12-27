@@ -63,8 +63,18 @@ import {
     busy: {}, qtyBusy: {}, moving: {}, flashId: '', flashScroll: true,
     loading: false, again: false,
     loaded: false, loadFailed: false, loadError: 0,
-    stream: null, adding: false
+    stream: null, streamOpen: false, streamOpened: false, adding: false
   };
+  var pollTimer = null;
+  // While the live stream is open it carries shopping changes; a slower poll is a backup.
+  // Without the stream, poll every 15 seconds as before.
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(function () {
+      if (!document.hidden) load();
+      schedulePoll();
+    }, S.streamOpen ? 60000 : 15000);
+  }
   var toastTimer = null;
   var orderDraft = [];
   var orderDefault = [];
@@ -617,8 +627,14 @@ import {
     try { stream = new EventSource(url); } catch (e) { return; }
     S.stream = stream;
     stream.onopen = function () {
+      S.streamOpen = true;
       setNet(true);
-      load();
+      var first = !S.streamOpened;
+      S.streamOpened = true;
+      // The first open follows the initial load() at page start. Reload only after
+      // a reconnect, or when that first load failed.
+      if (!first || S.loadFailed) load();
+      schedulePoll();
     };
     stream.addEventListener('shopping', function (event) {
       var data;
@@ -630,7 +646,9 @@ import {
     });
     stream.onerror = function () {
       // EventSource reconnects by itself. Keep the list usable while it does.
+      S.streamOpen = false;
       setNet(false);
+      schedulePoll();
     };
   }
 
@@ -699,8 +717,13 @@ import {
   window.addEventListener('offline', function () { setNet(false); });
   window.addEventListener('pagehide', function () {
     if (S.stream) { S.stream.close(); S.stream = null; }
+    S.streamOpen = false;
+    S.streamOpened = false;
   });
-  window.addEventListener('pageshow', function () {
+  window.addEventListener('pageshow', function (event) {
+    // The first pageshow event fires on page load, after the initial load() below.
+    // Only a restore from the back/forward cache needs to reload here.
+    if (!event.persisted) return;
     S.query = el.input.value || '';
     paintQuick();
     load();
@@ -711,5 +734,5 @@ import {
   paint();
   load();
   connectStream();
-  setInterval(function () { if (!document.hidden) load(); }, 15000);
+  schedulePoll();
 })();
