@@ -189,7 +189,7 @@ The page and API use plain HTTP on the home LAN, protected by the access key. Th
 
 ## Build and publish
 
-`npm run build` writes `dist/`. The Docker image builds it in a separate stage. `npm run deploy` deploys `dist/` to Cloudflare Workers. That site is public and has no data service, so it shows the demo data; do not put secrets in it.
+`npm run build` writes `dist/`. The Docker image builds it in a separate stage. `npm run deploy` deploys `dist/` to Cloudflare Workers. That site is public and has no data service, so it shows the demo data; do not put secrets in it. The deploy downloads Wrangler 4.145.0 on demand, so it is not part of `npm install`.
 
 ## What is live
 
