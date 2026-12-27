@@ -222,35 +222,71 @@ class FirewallTest(unittest.TestCase):
                     self.assert_prior_preserved(state)
                     self.assertEqual(state["tables"], state["prior"])
 
-    def test_replacement_and_every_activation_failure(self):
-        # Find real command boundaries in a successful second generation; fail each operation
-        # kind/stage (creation, rule append/check, snapshot, four inserts, post-insert verification).
-        baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
-        trace = baseline["trace"]
+    @staticmethod
+    def replacement_probe_groups(trace):
         first_insert = next(i for i, cmd in enumerate(trace) if cmd[1] == "-I")
         # Activation is exactly four inserts followed by four hook/body check pairs.
         # Reads in old-generation cleanup are deliberately non-fatal once the new policy verifies.
         activation_end = first_insert + 4 + 8
-        # Exercise every initial read, chain creation and activation failure.
-        probes = set(range(4))  # initial family/builtin reads
-        probes.update(i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] in ("-N", "-I"))
-        # Staged snapshots share one cleanup path per family; keep one per family.
-        for tool in ("iptables", "ip6tables"):
-            probes.add(next(i for i in range(first_insert - 4, first_insert) if trace[i][0] == tool))
-            for op in ("-A", "-C"):
-                probes.add(next(i for i, cmd in enumerate(trace) if cmd[:2] == [tool, op]))
-        probes.update(i for i in range(first_insert, activation_end) if trace[i][1] == "-S")
-        # Each probe uses its own temporary filesystem and doubles; run cases in parallel
-        # without sharing shell state or touching a host firewall.
+        return {
+            "initial_reads": list(range(4)),
+            "chain_creation": [i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] == "-N"],
+            "append_check": [next(i for i, cmd in enumerate(trace) if cmd[:2] == [tool, op])
+                             for tool in ("iptables", "ip6tables") for op in ("-A", "-C")],
+            # Staged snapshots share one cleanup path per family; keep one per family.
+            "snapshots": [next(i for i in range(first_insert - 4, first_insert) if trace[i][0] == tool)
+                          for tool in ("iptables", "ip6tables")],
+            "inserts": [i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] == "-I"],
+            "ipv4_readback": [i for i in range(first_insert, activation_end)
+                              if trace[i][1] == "-S" and trace[i][0] == "iptables"],
+            "ipv6_readback": [i for i in range(first_insert, activation_end)
+                              if trace[i][1] == "-S" and trace[i][0] == "ip6tables"],
+        }
+
+    def check_replacement_probes(self, group):
+        # Find real command boundaries in a successful second generation, then fail one
+        # operation kind/stage in this group. Each probe uses its own temporary filesystem
+        # and doubles; cases run in parallel without sharing shell state or touching a host firewall.
+        baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
+        trace = baseline["trace"]
+        probes = self.replacement_probe_groups(trace)[group]
+        # Start each probe from the installed policy so it only runs the failing
+        # replacement and rollback, not an extra successful generation first.
+        seed = {"tables": baseline["tables"]}
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as workers:
             futures = {index: workers.submit(
-                self.run_shell, f"frame_firewall || exit 1\nmockctl checkpoint\nmockctl arm {index + 1}\n"
-                "if frame_firewall; then exit 1; fi\nframe_firewall_healthy") for index in sorted(probes)}
+                self.run_shell, f"mockctl checkpoint\nmockctl arm {index + 1}\n"
+                "if frame_firewall; then exit 1; fi",
+                extra=seed) for index in sorted(probes)}
             for index, future in futures.items():
                 with self.subTest(command=trace[index], index=index + 1):
                     state = future.result()
                     self.assert_prior_preserved(state)
                     self.assertEqual(state["tables"], state["prior"], "rollback left candidate chains/hooks")
+
+    def test_replacement_initial_read_failures(self):
+        self.check_replacement_probes("initial_reads")
+
+    def test_replacement_chain_creation_failures(self):
+        self.check_replacement_probes("chain_creation")
+
+    def test_replacement_append_and_check_failures(self):
+        self.check_replacement_probes("append_check")
+
+    def test_replacement_snapshot_failures(self):
+        self.check_replacement_probes("snapshots")
+
+    def test_replacement_activation_insert_failures(self):
+        self.check_replacement_probes("inserts")
+
+    def test_replacement_ipv4_readback_failures(self):
+        self.check_replacement_probes("ipv4_readback")
+
+    def test_replacement_ipv6_readback_failures(self):
+        self.check_replacement_probes("ipv6_readback")
+
+    def test_replacement_normal_policy_preserves_android_rules(self):
+        baseline = self.run_shell("frame_firewall || exit 1\nmockctl checkpoint\nframe_firewall && frame_firewall_healthy")
         # Normal replacement has one pair per family; Android's original rules survive intact.
         for tool, table in baseline["tables"].items():
             self.assertEqual(len(table), 6)
