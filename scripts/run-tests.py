@@ -45,19 +45,20 @@ def run_test(test: str) -> dict:
         )
         returncode = result.returncode
         output = result.stdout + result.stderr
-        timed_out = False
     except subprocess.TimeoutExpired as exc:
         returncode = 124
-        output = (exc.stdout or "") + (exc.stderr or "") + f"\nTIMEOUT after {TIMEOUT_SECONDS}s"
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        timed_out = True
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode(errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        output = stdout + stderr + f"\nTIMEOUT after {TIMEOUT_SECONDS}s"
     return {
         "test": test,
         "returncode": returncode,
         "duration": time.monotonic() - started,
         "output": output,
-        "timed_out": timed_out,
     }
 
 

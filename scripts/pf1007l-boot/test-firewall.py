@@ -231,14 +231,11 @@ class FirewallTest(unittest.TestCase):
         # Activation is exactly four inserts followed by four hook/body check pairs.
         # Reads in old-generation cleanup are deliberately non-fatal once the new policy verifies.
         activation_end = first_insert + 4 + 8
-        # Initial family/builtin read failures change nothing and are covered by
-        # test_missing_family_or_state_support_preserves_rules.
-        probes = set()
-        probes.update(i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] == "-I")
-        # Chain creation and staged snapshots share one cleanup path per family;
-        # test one of each per family. Keep every activation insert and check.
+        # Exercise every initial read, chain creation and activation failure.
+        probes = set(range(4))  # initial family/builtin reads
+        probes.update(i for i, cmd in enumerate(trace[:activation_end]) if cmd[1] in ("-N", "-I"))
+        # Staged snapshots share one cleanup path per family; keep one per family.
         for tool in ("iptables", "ip6tables"):
-            probes.add(next(i for i, cmd in enumerate(trace[:first_insert]) if cmd[:2] == [tool, "-N"]))
             probes.add(next(i for i in range(first_insert - 4, first_insert) if trace[i][0] == tool))
             for op in ("-A", "-C"):
                 probes.add(next(i for i, cmd in enumerate(trace) if cmd[:2] == [tool, op]))
