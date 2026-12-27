@@ -11,11 +11,7 @@ from pathlib import Path
 import sys
 
 
-def mock_command():
-    path = Path(os.environ["MOCK_STATE"])
-    state = json.loads(path.read_text())
-    tool = Path(sys.argv[0]).name
-    args = sys.argv[1:]
+def handle_mock(state, tool, args):
     rc, output = 0, ""
     if tool == "mockctl":
         if args[0] == "checkpoint":
@@ -96,13 +92,43 @@ def mock_command():
                     del table[name]
             else:
                 raise AssertionError(f"Unexpected mock command: {args}")
+    return rc, output
+
+
+def mock_command():
+    path = Path(os.environ["MOCK_STATE"])
+    state = json.loads(path.read_text())
+    rc, output = handle_mock(state, Path(sys.argv[0]).name, sys.argv[1:])
     path.write_text(json.dumps(state))
     sys.stdout.write(output)
     sys.exit(rc)
 
 
+def mock_server():
+    """Serve mock commands for one shell run, then exit when the parent closes it."""
+    state_path = Path(os.environ["MOCK_STATE"])
+    request_path = Path(os.environ["MOCK_REQUEST"])
+    signal_fifo = os.environ["MOCK_SIGNAL"]
+    response_fifo = os.environ["MOCK_RESPONSE"]
+    rc_fifo = os.environ["MOCK_RC"]
+    state = json.loads(state_path.read_text())
+    while True:
+        with open(signal_fifo, "r") as signal:
+            if not signal.read(1):
+                continue
+        lines = request_path.read_text().splitlines()
+        rc, output = handle_mock(state, lines[0], lines[1:])
+        state_path.write_text(json.dumps(state))
+        with open(response_fifo, "w") as response:
+            response.write(output)
+        with open(rc_fifo, "w") as rc_file:
+            rc_file.write(f"{rc}\n")
+
+
 if Path(sys.argv[0]).name in ("iptables", "ip6tables", "log", "mockctl"):
     mock_command()
+if len(sys.argv) > 1 and sys.argv[1] == "--mock-server":
+    mock_server()
 
 import ipaddress
 import shlex
@@ -146,8 +172,20 @@ class FirewallTest(unittest.TestCase):
     def run_shell(self, commands, *, extra=None, config=None):
         with tempfile.TemporaryDirectory(prefix="frame-firewall-test-") as temp:
             directory = Path(temp)
+            request_path = directory / "request"
+            for name in ("signal", "response", "rc"):
+                os.mkfifo(directory / name)
             for tool in ("iptables", "ip6tables", "log", "mockctl"):
-                (directory / tool).symlink_to(Path(__file__).resolve())
+                wrapper = directory / tool
+                wrapper.write_text(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' '{tool}' \"$@\" > \"$MOCK_REQUEST\"\n"
+                    "printf x > \"$MOCK_SIGNAL\"\n"
+                    "cat \"$MOCK_RESPONSE\"\n"
+                    "IFS= read -r rc < \"$MOCK_RC\" || rc=1\n"
+                    "exit \"$rc\"\n"
+                )
+                wrapper.chmod(0o755)
             table = {"INPUT": [["-j", "ANDROID_IN"]], "OUTPUT": [["-j", "ANDROID_OUT"]],
                      "ANDROID_IN": [["-j", "RETURN"]], "ANDROID_OUT": [["-j", "RETURN"]]}
             initial = {"tables": {"iptables": table, "ip6tables": table}, "trace": [],
@@ -155,13 +193,25 @@ class FirewallTest(unittest.TestCase):
             initial.update(extra or {})
             state_path = directory / "state.json"
             state_path.write_text(json.dumps(initial))
-            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MOCK_STATE=str(state_path))
+            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MOCK_STATE=str(state_path),
+                       MOCK_REQUEST=str(request_path), MOCK_SIGNAL=str(directory / "signal"),
+                       MOCK_RESPONSE=str(directory / "response"), MOCK_RC=str(directory / "rc"))
             env.update(FIREWALL_ALLOW="192.0.2.10:8080 198.51.100.10:443", FIREWALL_DNS="192.0.2.53",
                        ADB_ALLOW="192.0.2.0/24")
             env.update(config or {})
             helper = Path(__file__).parent / "device/frame-firewall.sh"
-            result = subprocess.run(["bash", "-u", "-c", f". {shlex.quote(str(helper))}\n{commands}"],
-                                    env=env, text=True, capture_output=True, timeout=90)
+            server = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--mock-server"],
+                                      env=env)
+            try:
+                result = subprocess.run(["bash", "-u", "-c", f". {shlex.quote(str(helper))}\n{commands}"],
+                                        env=env, text=True, capture_output=True, timeout=90)
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             state = json.loads(state_path.read_text())
             self.assertEqual(state["unsafe_flush"], [], "An active/referenced chain was flushed")
