@@ -17,7 +17,8 @@
     "preview": "vite preview",
     "deploy": "vite build && npx --yes wrangler@4.145.0 deploy",
     "deploy:proxmox": "bash deploy/proxmox/deploy-proxmox.sh",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "test": "node --test scripts/test-push.mjs"
   },
   "devDependencies": {
     "vite": "^8.3.1"

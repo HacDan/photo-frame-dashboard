@@ -47,5 +47,7 @@ jobs:
         run: npm ci
       - name: Check dashboard scripts
         run: npm run check
+      - name: Test dashboard live push
+        run: npm test
       - name: Build dashboard
         run: npm run build
