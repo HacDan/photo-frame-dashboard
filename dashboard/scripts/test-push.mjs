@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -324,7 +324,7 @@ async function openSse(baseUrl) {
 
 // Run the dashboard server from a temp copy so the test never reads or writes
 // dashboard/.data, .env or state files in the real project.
-async function startHarness({ fallbackMs }) {
+async function startHarness({ fallbackMs = null, clock = false } = {}) {
   const initialFamilyEvent = calendarEvent(1, 'Mock Initial', 'initial-1');
   const calendarEvents = new Map([
     ['calendar.family', [initialFamilyEvent]],
@@ -419,6 +419,7 @@ async function startHarness({ fallbackMs }) {
   let child = null;
   let exited = null;
   let url = '';
+  let clockFile = null;
   const logs = [];
   try {
     tmp = await mkdtemp(join(tmpdir(), 'homehq-push-test-'));
@@ -428,9 +429,13 @@ async function startHarness({ fallbackMs }) {
       if (name.endsWith('.mjs')) await cp(join(SERVER_DIR, name), join(tmp, 'server', name));
     }
     await writeFile(join(tmp, '.data', 'family.json'), JSON.stringify(FAMILY, null, 2));
+    if (clock) {
+      clockFile = join(tmp, 'clock-offset.txt');
+      await writeFile(clockFile, '0');
+    }
     // Keep the child offline: only the mock Home Assistant may answer.
     const preload = join(tmp, 'block-external-fetch.mjs');
-    await writeFile(preload, [
+    const preloadLines = [
       'const allow = process.env.HA_URL;',
       'const realFetch = globalThis.fetch;',
       'globalThis.fetch = function blockedFetch(input, init) {',
@@ -440,31 +445,59 @@ async function startHarness({ fallbackMs }) {
       '  }',
       '  return realFetch.call(this, input, init);',
       '};',
-      '',
-    ].join('\n'));
+    ];
+    if (clock) {
+      preloadLines.unshift('import { readFileSync } from "node:fs";', '');
+      preloadLines.push(
+        'const clockFile = process.env.HOMEHQ_TEST_CLOCK_FILE;',
+        'if (clockFile) {',
+        '  const baseNow = Date.now();',
+        '  const realNow = Date.now.bind(Date);',
+        '  let offset = 0;',
+        '  let checkedAt = 0;',
+        '  Date.now = () => {',
+        '    const now = realNow();',
+        '    if (now - checkedAt >= 5) {',
+        '      checkedAt = now;',
+        '      try {',
+        '        const text = readFileSync(clockFile, "utf8").trim();',
+        '        if (text) offset = Number(text) || 0;',
+        '      } catch {}',
+        '    }',
+        '    return baseNow + offset;',
+        '  };',
+        '}',
+        '',
+      );
+    }
+    await writeFile(preload, preloadLines.join('\n'));
 
     const port = await freePort();
+    const env = {
+      ...process.env,
+      HA_URL: 'http://127.0.0.1:' + mockPort,
+      HA_TOKEN: TOKEN,
+      HA_TOKEN_FILE: '',
+      HOMEHQ_KEY: '',
+      HOMEHQ_KEY_FILE: '',
+      HOMEHQ_HOST: '127.0.0.1',
+      HOMEHQ_PORT: String(port),
+      HOMEHQ_STATE_DIR: join(tmp, 'state'),
+      HOMEHQ_PUSH: '1',
+      HOMEHQ_CALENDAR_TTL_MS: '100',
+      IMMICH_URL: '',
+      IMMICH_API_KEY: '',
+      PIHOLE_URLS: '',
+      PIHOLE_URL: '',
+      PIHOLE_PASSWORD: '',
+    };
+    delete env.HOMEHQ_CALENDAR_FALLBACK_MS;
+    delete env.HOMEHQ_TEST_CLOCK_FILE;
+    if (fallbackMs != null) env.HOMEHQ_CALENDAR_FALLBACK_MS = String(fallbackMs);
+    if (clockFile) env.HOMEHQ_TEST_CLOCK_FILE = clockFile;
     child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, join(tmp, 'server', 'index.mjs')], {
       cwd: tmp,
-      env: {
-        ...process.env,
-        HA_URL: 'http://127.0.0.1:' + mockPort,
-        HA_TOKEN: TOKEN,
-        HA_TOKEN_FILE: '',
-        HOMEHQ_KEY: '',
-        HOMEHQ_KEY_FILE: '',
-        HOMEHQ_HOST: '127.0.0.1',
-        HOMEHQ_PORT: String(port),
-        HOMEHQ_STATE_DIR: join(tmp, 'state'),
-        HOMEHQ_PUSH: '1',
-        HOMEHQ_CALENDAR_TTL_MS: '100',
-        HOMEHQ_CALENDAR_FALLBACK_MS: String(fallbackMs),
-        IMMICH_URL: '',
-        IMMICH_API_KEY: '',
-        PIHOLE_URLS: '',
-        PIHOLE_URL: '',
-        PIHOLE_PASSWORD: '',
-      },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stdout.on('data', (chunk) => logs.push(String(chunk)));
@@ -505,7 +538,15 @@ async function startHarness({ fallbackMs }) {
     return stopping;
   }
 
-  return { url, mock, stop, initialFamilyEvent };
+  return {
+    url, mock, stop, initialFamilyEvent,
+    async setClockOffset(ms) {
+      if (!clockFile) throw new Error('Clock control is not enabled for this harness');
+      const next = clockFile + '.next';
+      await writeFile(next, String(ms));
+      await rename(next, clockFile);
+    },
+  };
 }
 
 // Run dashboard/js/live.js in a small browser-like context. Real network calls go to
@@ -688,6 +729,46 @@ test('calendar REST fallback waits for the configured interval while push keeps 
 
   const after = await getJson(h.url + '/api/snapshot');
   assert.deepEqual(after.events.map((event) => event.title).sort(), ['Mock Initial', 'Mock Push Event']);
+});
+
+test('calendar REST fallback defaults to one hour when HOMEHQ_CALENDAR_FALLBACK_MS is not set', async (t) => {
+  const h = await startHarness({ clock: true });
+  t.after(() => h.stop());
+
+  await waitForPushReady(h);
+
+  const sse = await openSse(h.url);
+  t.after(() => sse.close());
+  const ready = await sse.waitFor(
+    (event) => (event.event === 'ready' || event.event === 'status') &&
+      event.data && event.data.pushReady === true,
+    5000,
+    'pushReady true on the live stream'
+  );
+  assert.equal(ready.data.push, 'connected');
+
+  await waitUntil(() => h.mock.calendarRequests.length >= 2, 3000, 'first calendar REST batch');
+  assert.equal(h.mock.calendarRequests.length, 2, 'one REST read per calendar');
+  await delay(250);
+  assert.equal(h.mock.calendarRequests.length, 2,
+    'no calendar REST fallback while the default one-hour wait has not elapsed');
+
+  // Move the fixed server clock to just before the boundary without waiting an hour.
+  await h.setClockOffset(60 * 60 * 1000 - 1);
+  await delay(400);
+  assert.equal(h.mock.calendarRequests.length, 2,
+    'calendar REST fallback does not run before one hour');
+
+  await h.setClockOffset(60 * 60 * 1000);
+  await waitUntil(() => h.mock.calendarRequests.length >= 4, 2000,
+    'default one-hour calendar REST fallback');
+  await delay(250);
+  assert.equal(h.mock.calendarRequests.length, 4,
+    'one REST read per calendar on the default fallback');
+  assert.deepEqual(
+    new Set(h.mock.calendarRequests.slice(2).map((request) => request.entity)),
+    new Set(['calendar.family', 'calendar.meal_planner'])
+  );
 });
 
 test('frame snapshot poll runs every 300 s while pushReady is true and returns to 60 s on push loss', async (t) => {
