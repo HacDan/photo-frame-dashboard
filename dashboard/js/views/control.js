@@ -1139,14 +1139,12 @@
       }
       updateNote();
       // Rebuild only when the data that paint() shows changed. A rebuild without
-      // changes (visible rerender or hidden prebuild) keeps the camera image, its age
-      // and the Pi-hole poll timer as they are.
+      // changes keeps the camera image, its age and the Pi-hole poll timer as they are.
       if (V.sig !== signature()) {
         V.camAge = 0;
         paint();
       }
-      // A hidden prebuild calls show() and then hide(). Start timers only when Control
-      // is actually on screen, so a prebuild cannot fetch Pi-hole or refresh the camera.
+      // Start timers only when Control is on screen.
       if (App.current === 'control') {
         if (!V.camTimer) camTimer();
         if (!V.piholeTimer) startPihole();

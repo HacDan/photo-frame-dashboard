@@ -166,8 +166,8 @@ unit and workload. These are also useful implementation patterns when building y
 - **Choose an inactive-view policy deliberately.** A simple site can retain fetched data
   and defer DOM updates while its view or the document is hidden, then render the latest
   state on return. Keep fetch/cache/backoff independent of visual activity. The demo's
-  `js/app.js` deliberately prebuilds hidden views to improve navigation latency; removing
-  that behavior has a tradeoff, so measure before changing it. Stop unnecessary slideshow
+  `js/app.js` builds a view only when it is opened; prebuilding hidden views is a
+  tradeoff, so measure before adding it. Stop unnecessary slideshow
   timers when their view is inactive.
 - **Keep correctness deadlines independent.** Reducing clock/chart painting does not mean
   slowing authentication expiry, schedule boundaries or inactivity checks. Recompute from

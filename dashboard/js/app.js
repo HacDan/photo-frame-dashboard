@@ -451,7 +451,6 @@
     App.setMode(D.live && App.isNight() ? 'night' : 'day');
     App.resetIdle();
     App.go(location.hash.slice(1) || 'home');
-    refreshStale(1500);
     // The prototype drawer is for the static demo only.
     if (!D.live && document.documentElement.getAttribute('data-homehq-service') !== '1') {
       setTimeout(function () { App.toast('Tip: press and hold the <b>clock</b> in the sidebar for demo controls', { ms: 6000, icon: 'bolt' }); }, 1200);

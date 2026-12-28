@@ -162,7 +162,7 @@
 
   function tick() {
     // A camera wall is a monitor: keep the app from returning to Today while it is open.
-    // Only the visible view runs this tick; hidden prebuild calls start() and stop() only.
+    // Only the visible view runs this tick.
     App.resetIdle();
     V.age++;
     if (V.age >= REFRESH_SEC) {
