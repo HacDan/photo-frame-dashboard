@@ -43,6 +43,11 @@ if expected != '-':
     for s, e, p, doff in written:
         if p not in cache: cache.clear(); cache[p] = open(p, 'rb').read()
         h.update(cache[p][doff:doff + (e - s)])
-    eh = hashlib.sha256(open(expected, 'rb').read()).hexdigest()
-    check(h.hexdigest() == eh, f'replayed pieces sha256 {h.hexdigest()[:16]} == expected {eh[:16]}')
+    eh = hashlib.sha256()
+    with open(expected, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            eh.update(chunk)
+    expected_hash = eh.hexdigest()
+    check(h.hexdigest() == expected_hash,
+          f'replayed pieces sha256 {h.hexdigest()[:16]} == expected {expected_hash[:16]}')
 print('OVERALL:', 'PASS' if ok else 'FAIL'); sys.exit(0 if ok else 1)
