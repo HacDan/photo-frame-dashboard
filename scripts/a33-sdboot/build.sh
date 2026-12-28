@@ -33,7 +33,7 @@ if [ "${A33_EMMC_4BIT:-0}" = 1 ]; then
   fi
   if [ "$(grep -c 'bus-width = <8>;' "$DTS")" = 1 ]; then
     sed -i 's/bus-width = <8>;/bus-width = <4>;\n\tmax-frequency = <26000000>;/' "$DTS"
-  elif [ "$(grep -c 'bus-width = <4>;' "$DTS")" != 1 ] || ! grep -q 'max-frequency = <26000000>;' "$DTS"; then
+  elif ! grep -A1 'bus-width = <4>;' "$DTS" | grep -q 'max-frequency = <26000000>;'; then
     echo "FAIL: unexpected &mmc2 in $DTS" >&2; exit 1
   fi
   SRC="$W"
