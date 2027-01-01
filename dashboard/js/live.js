@@ -30,6 +30,7 @@ import { applyChores } from './chores-shared.js';
   var streamLastChunkAt = 0;
   var streamWatchTimer = null;
   var STREAM_RETRY = [1000, 2000, 5000, 15000, 60000];
+  var eventsKey = null;
 
   function idList(list, fallback) {
     var ids = Array.isArray(list) && list.length ? list.slice() : fallback.slice();
@@ -54,24 +55,29 @@ import { applyChores } from './chores-shared.js';
     });
     D.ALL = D.people.map(function (p) { return p.id; });
 
-    D.events = (snapshot.events || []).map(function (e, i) {
-      var ids = idList(e.people, D.ALL);
-      if (!ids.length) ids = D.ALL.slice();
-      return {
-        id: e.id || 'live-' + i,
-        title: e.title || 'Untitled',
-        start: new Date(e.start),
-        end: new Date(e.end),
-        allDay: !!e.allDay,
-        people: ids,
-        loc: e.loc || '',
-        notes: e.notes || '',
-        travel: e.travel || null,
-        calendar: e.calendar || '',
-        calendarName: e.calendarName || '',
-        calendarColor: e.calendarColor || ''
-      };
-    }).filter(function (e) { return !isNaN(+e.start) && !isNaN(+e.end); });
+    var rawEvents = snapshot.events || [];
+    var nextEventsKey = JSON.stringify([D.ALL, rawEvents]);
+    if (nextEventsKey !== eventsKey) {
+      eventsKey = nextEventsKey;
+      D.events = rawEvents.map(function (e, i) {
+        var ids = idList(e.people, D.ALL);
+        if (!ids.length) ids = D.ALL.slice();
+        return {
+          id: e.id || 'live-' + i,
+          title: e.title || 'Untitled',
+          start: new Date(e.start),
+          end: new Date(e.end),
+          allDay: !!e.allDay,
+          people: ids,
+          loc: e.loc || '',
+          notes: e.notes || '',
+          travel: e.travel || null,
+          calendar: e.calendar || '',
+          calendarName: e.calendarName || '',
+          calendarColor: e.calendarColor || ''
+        };
+      }).filter(function (e) { return !isNaN(+e.start) && !isNaN(+e.end); });
+    }
 
     D.weatherLive = !!snapshot.weather;
     if (snapshot.weather) D.weather = snapshot.weather;
@@ -198,6 +204,7 @@ import { applyChores } from './chores-shared.js';
   // hidden view or a manual boot-screen removal cannot show another household's names.
   // These are the fields live.js owns; the other demo collections stay and are labelled.
   function clearDemoFamily() {
+    eventsKey = null;
     D.people = [];
     D.ALL = [];
     D.events = [];

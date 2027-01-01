@@ -183,6 +183,7 @@ function handleWsMessage(conn, mock, message) {
     return;
   }
   if (message.type === 'subscribe_events') {
+    if (message.event_type === 'state_changed') mock.stateSubs.set(message.id, conn);
     sendJson(conn, { id: message.id, type: 'result', success: true });
     return;
   }
@@ -198,6 +199,7 @@ function handleWsMessage(conn, mock, message) {
   }
   if (message.type === 'unsubscribe_events') {
     mock.calendarSubs.delete(message.subscription);
+    mock.stateSubs.delete(message.subscription);
     sendJson(conn, { id: message.id, type: 'result', success: true });
   }
 }
@@ -231,6 +233,7 @@ function attachWebSocket(server, mock) {
     const gone = () => {
       conn.open = false;
       mock.wsConns.delete(conn);
+      for (const [id, sub] of mock.stateSubs) if (sub === conn) mock.stateSubs.delete(id);
     };
     socket.on('close', gone);
     socket.on('error', gone);
@@ -335,7 +338,23 @@ async function startHarness({ fallbackMs = null, clock = false } = {}) {
     calendarEvents,
     wsConns: new Set(),
     calendarSubs: new Map(),
+    stateSubs: new Map(),
     refuseWs: false,
+    emitState(entityId, state, attributes) {
+      const index = STATES.findIndex((entry) => entry.entity_id === entityId);
+      const previous = index >= 0 ? STATES[index] : null;
+      const next = { entity_id: entityId, state, attributes: attributes || (previous ? previous.attributes : {}) };
+      if (index >= 0) STATES[index] = next;
+      else STATES.push(next);
+      for (const [id, conn] of mock.stateSubs) {
+        if (!conn.open) continue;
+        sendJson(conn, {
+          id,
+          type: 'event',
+          event: { event_type: 'state_changed', data: { entity_id: entityId, old_state: previous, new_state: next } },
+        });
+      }
+    },
     updateCalendar(entity, events) {
       calendarEvents.set(entity, events);
       for (const [id, sub] of mock.calendarSubs) {
@@ -354,6 +373,7 @@ async function startHarness({ fallbackMs = null, clock = false } = {}) {
         conn.open = false;
       }
       mock.wsConns.clear();
+      mock.stateSubs.clear();
     },
     calendarSubsReady(count) {
       const entities = new Set();
@@ -805,4 +825,20 @@ test('frame snapshot poll runs every 300 s while pushReady is true and returns t
   assert.notEqual(ready.data.push, 'connected');
 
   frame.stop();
+});
+
+test('frame reuses event objects when a snapshot changes without calendar changes', async (t) => {
+  const h = await startHarness({ fallbackMs: 60000 });
+  t.after(() => h.stop());
+  await waitForPushReady(h);
+  const frame = await startFrame(h.url);
+  t.after(() => frame.stop());
+  await waitUntil(() => frame.data.live && frame.data.people.length > 0, 5000, 'frame live data');
+  await waitUntil(async () => (await getJson(h.url + '/api/health')).push.clients >= 1, 5000, 'frame stream');
+  const events = frame.data.events;
+  assert.ok(events.length > 0, 'frame has the initial event');
+  const before = frame.data.live.revision;
+  h.mock.emitState('person.david', 'not_home', { friendly_name: 'David' });
+  await waitUntil(() => frame.data.live.revision > before && frame.data.people[0].home === false, 5000, 'frame snapshot after state change');
+  assert.strictEqual(frame.data.events, events, 'unchanged events are reused');
 });
