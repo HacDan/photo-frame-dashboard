@@ -1,11 +1,12 @@
 // Calendar: Day-by-person lanes (default), 3-day, rolling week, month.
-import { calendarBounds, dayEvents } from '../calendar-shared.js';
+import { calendarBounds, dayEvents, rollDay } from '../calendar-shared.js';
 (function () {
   'use strict';
   var D = window.DATA;
   var PX = 72, DEFAULT_START = 6, DEFAULT_END = 23; // 72px per hour, 6 AM → 11 PM by default
   var V = { mode: 'day', date: null, el: null, scroll: null, swipe: null,
-    startHour: DEFAULT_START, endHour: DEFAULT_END, all: [], dayCache: {} };
+    startHour: DEFAULT_START, endHour: DEFAULT_END, all: [], dayCache: {},
+    todayKey: null, dirty: false, rendered: null };
   var MODES = [['day', 'Today'], ['upcoming', 'Upcoming'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month']];
 
   function colorStyle(hex) {
@@ -30,6 +31,27 @@ import { calendarBounds, dayEvents } from '../calendar-shared.js';
     var key = +App.dayStart(day);
     if (!V.dayCache[key]) V.dayCache[key] = dayEvents(V.all, day, App.dayStart, App.addDays);
     return V.dayCache[key];
+  }
+  function peopleKey() {
+    return D.people.map(function (p) { return [p.id, p.name, p.color, p.rgb, p.ink].join('~'); }).join('|');
+  }
+  function needsRender() {
+    var r = V.rendered;
+    if (V.dirty || !r) return true;
+    return r.mode !== V.mode || r.date !== +V.date || r.events !== D.events ||
+      r.calMode !== App.calMode || r.family !== D.family || r.people !== peopleKey();
+  }
+  function syncDay() {
+    var today = App.dayStart(App.now());
+    var key = +today;
+    if (V.todayKey == null) { V.todayKey = key; return false; }
+    if (key === V.todayKey) return false;
+    var rolled = rollDay(V.date, V.mode, new Date(V.todayKey), today);
+    V.todayKey = key;
+    if (!rolled.changed) return false;
+    V.date = rolled.date;
+    V.scroll = null;
+    return true;
   }
 
   // Overlap layout → [{e, col, cols}] (cols capped at 2, extra returned as overflow groups)
@@ -294,6 +316,9 @@ import { calendarBounds, dayEvents } from '../calendar-shared.js';
       sc.scrollTop = top;
       sc.addEventListener('scroll', function () { V.scroll = sc.scrollTop; });
     }
+    V.dirty = false;
+    V.todayKey = +App.dayStart(App.now());
+    V.rendered = { mode: V.mode, date: +V.date, events: D.events, calMode: App.calMode, family: D.family, people: peopleKey() };
   }
 
   function nav(dir) {
@@ -444,8 +469,10 @@ import { calendarBounds, dayEvents } from '../calendar-shared.js';
         V.swipe = App.swipe(el, function (dir) { nav(dir); });
       }
       // A rerender (demo clock, or a feed refresh landing while the view is open) is not an
-      // entry, so it leaves the view on the day being read.
-      if (!opts.rerender) enter();
+      // entry, so it leaves the view on the day being read. Skip it when nothing shown changed.
+      if (!opts || !opts.rerender) { enter(); render(); return; }
+      if (syncDay()) { render(); return; }
+      if (!needsRender()) return;
       render();
     },
     // The rail tap usually lands here, not in show(): App.go only rebuilds a view that is
@@ -455,9 +482,20 @@ import { calendarBounds, dayEvents } from '../calendar-shared.js';
   });
   App.on('minute', function () {
     if (App.current !== 'calendar') return;
+    if (syncDay()) { render(); return; }
     var line = V.el.querySelector('.now-line');
     var now = App.now();
-    if (line) { line.style.top = y(now) + 'px'; line.querySelector('span').textContent = App.fmt.time(now, false); }
+    var inRange = now.getHours() >= V.startHour && now.getHours() < V.endHour;
+    if (!inRange) { if (line) line.style.display = 'none'; return; }
+    if (!line) {
+      if (V.mode === 'day' && App.sameDay(V.date, now)) render();
+      else if (V.mode === '3day' && [0, 1, 2].some(function (i) { return App.sameDay(App.addDays(V.date, i), now); })) render();
+      return;
+    }
+    line.style.display = '';
+    line.style.top = y(now) + 'px';
+    var sp = line.querySelector('span');
+    if (sp) sp.textContent = App.fmt.time(now, false);
   });
-  App.on('time', function () { V.date = App.dayStart(App.now()); V.scroll = null; });
+  App.on('time', function () { V.dirty = true; V.date = App.dayStart(App.now()); V.scroll = null; });
 })();
