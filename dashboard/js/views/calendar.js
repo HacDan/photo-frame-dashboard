@@ -1,9 +1,11 @@
-// Calendar: Today-by-person lanes (default), 3-day, rolling week, month.
+// Calendar: Day-by-person lanes (default), 3-day, rolling week, month.
+import { calendarBounds, dayEvents } from '../calendar-shared.js';
 (function () {
   'use strict';
   var D = window.DATA;
-  var PX = 72, START = 6, END = 23; // 72px per hour, 6 AM → 11 PM
-  var V = { mode: 'day', date: null, el: null, scroll: null, swipe: null };
+  var PX = 72, DEFAULT_START = 6, DEFAULT_END = 23; // 72px per hour, 6 AM → 11 PM by default
+  var V = { mode: 'day', date: null, el: null, scroll: null, swipe: null,
+    startHour: DEFAULT_START, endHour: DEFAULT_END, all: [], dayCache: {} };
   var MODES = [['day', 'Today'], ['upcoming', 'Upcoming'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month']];
 
   function colorStyle(hex) {
@@ -14,13 +16,20 @@
     return '--c:' + hex + ';--c-rgb:' + r + ' ' + g + ' ' + b + ';--c-ink:' + (lum > 0.5 ? '#111111' : '#FFFFFF');
   }
 
-  function y(d) { return ((d.getHours() + d.getMinutes() / 60) - START) * PX; }
+  function y(d) { return ((d.getHours() + d.getMinutes() / 60) - V.startHour) * PX; }
   function clampTop(e, day) {
     var s = App.dayStart(day);
-    var a = e.start < s ? new Date(+s + START * 36e5) : e.start;
-    var endOfDay = new Date(+s + END * 36e5);
+    var a = e.start < s ? new Date(+s + V.startHour * 36e5) : e.start;
+    var endOfDay = new Date(+s + V.endHour * 36e5);
     var b = e.end > endOfDay ? endOfDay : e.end;
-    return { top: Math.max(0, y(a)), h: Math.max(24, y(b) - Math.max(0, y(a)) - 3) };
+    var top = Math.max(0, y(a));
+    var bottom = +b >= +App.addDays(s, 1) ? (V.endHour - V.startHour) * PX : Math.max(0, y(b));
+    return { top: top, h: Math.max(24, bottom - top - 3) };
+  }
+  function getDay(day) {
+    var key = +App.dayStart(day);
+    if (!V.dayCache[key]) V.dayCache[key] = dayEvents(V.all, day, App.dayStart, App.addDays);
+    return V.dayCache[key];
   }
 
   // Overlap layout → [{e, col, cols}] (cols capped at 2, extra returned as overflow groups)
@@ -79,23 +88,31 @@
 
   function hoursCol() {
     var h = '';
-    for (var i = START; i <= END; i++) {
-      h += '<div class="hr" style="top:' + (i - START) * PX + 'px"><span>' + (i === 12 ? 'Noon' : (i % 12 || 12) + (i < 12 ? ' AM' : ' PM')) + '</span></div>';
+    for (var i = V.startHour; i <= V.endHour; i++) {
+      var label = i === 24 ? '12 AM' : (i === 12 ? 'Noon' : (i % 12 || 12) + (i < 12 ? ' AM' : ' PM'));
+      h += '<div class="hr" style="top:' + (i - V.startHour) * PX + 'px"><span>' + label + '</span></div>';
     }
     return h;
   }
   function nowLine(days) {
     var now = App.now(), idx = -1;
     days.forEach(function (d, i) { if (App.sameDay(d, now)) idx = i; });
-    if (idx < 0 || now.getHours() < START || now.getHours() >= END) return '';
+    if (idx < 0 || now.getHours() < V.startHour || now.getHours() >= V.endHour) return '';
     return '<div class="now-line" style="top:' + y(now) + 'px"><span class="num">' + App.fmt.time(now, false) + '</span></div>';
   }
 
-  // ------------------------------------------------------------ Today (lanes per person)
+  // ------------------------------------------------------------ Day (lanes per person)
+  function laneHeads() {
+    return '<div class="lanes-head" style="grid-template-columns:64px repeat(' + (D.people.length || 1) + ',1fr)">' +
+      '<div class="gutter"></div>' + D.people.map(function (p) {
+        return '<div class="lane-head" style="' + App.pstyle(p) + '">' + App.avatar(p, 28) + '<b>' + App.esc(p.name) + '</b></div>';
+      }).join('') + '</div>';
+  }
   function dayView() {
     var day = V.date;
-    var fam = App.timedOn(day).filter(App.isFamily);
-    var allDay = App.allDayOn(day);
+    var list = getDay(day);
+    var fam = list.timed.filter(App.isFamily);
+    var allDay = list.allDay;
     var ad = allDay.length ? '<div class="allday"><div class="gutter label">All day</div><div class="allday-grid" style="grid-template-columns:repeat(' + D.people.length + ',1fr)">' + allDay.map(function (e) {
       var fam2 = App.isFamily(e);
       var idx = D.people.map(function (p) { return p.id; }).indexOf(e.people[0]);
@@ -104,11 +121,11 @@
       return '<button class="ad' + (e.start < s ? ' ad--cont' : '') + '" data-ev="' + e.id + '" style="grid-column:' + col + ';' + eventStyle(e) + '">' +
         (e.start < s ? App.icon('left', 16) : '') + App.esc(e.title) + (spanDays > 1 ? ' <small>Day ' + dayN + ' of ' + spanDays + '</small>' : '') + '</button>';
     }).join('') + '</div></div>' : '';
-    var grid = '<div class="grid-scroll"><div class="grid" style="height:' + (END - START) * PX + 'px">' +
+    var grid = '<div class="grid-scroll"><div class="grid" style="height:' + (V.endHour - V.startHour) * PX + 'px">' +
       '<div class="hours">' + hoursCol() + '</div>' +
-      '<div class="lanes' + (D.people.length > 4 ? ' lanes--many' : '') + '" style="grid-template-columns:repeat(' + D.people.length + ',1fr)">' + D.people.map(function (p) {
-        var list = App.timedOn(day, p.id).filter(function (e) { return !App.isFamily(e); });
-        return '<div class="lane" style="' + App.pstyle(p) + '">' + placeBlocks(list, null, p.id) + '</div>';
+      '<div class="lanes' + (D.people.length > 4 ? ' lanes--many' : '') + '" style="grid-template-columns:repeat(' + (D.people.length || 1) + ',1fr)">' + D.people.map(function (p) {
+        var laneList = list.timed.filter(function (e) { return !App.isFamily(e) && e.people.indexOf(p.id) > -1; });
+        return '<div class="lane" style="' + App.pstyle(p) + '">' + placeBlocks(laneList, null, p.id) + '</div>';
       }).join('') +
       '<div class="lane-fam">' + fam.map(function (e) {
         var b = clampTop(e, day);
@@ -116,15 +133,15 @@
       }).join('') + '</div>' +
       nowLine([day]) + '</div>' +
       '</div></div>';
-    var empty = !App.timedOn(day).length && !allDay.length ? '<div class="cal-empty serif">Nothing on the calendar.<br><i>A rare, quiet day.</i></div>' : '';
-    return '<div class="cal-day">' + ad + grid + empty + '</div>';
+    var empty = !list.timed.length && !allDay.length ? '<div class="cal-empty serif">Nothing on the calendar.<br><i>A rare, quiet day.</i></div>' : '';
+    return '<div class="cal-day">' + laneHeads() + ad + grid + empty + '</div>';
   }
 
   // ------------------------------------------------------------ 3 day
   function threeDay() {
     var days = [0, 1, 2].map(function (i) { return App.addDays(V.date, i); });
     var now = App.now();
-    var anyAllDay = days.some(function (d) { return App.allDayOn(d).length; });
+    var anyAllDay = days.some(function (d) { return getDay(d).allDay.length; });
     var head = '<div class="lanes-head"><div class="gutter"></div>' + days.map(function (d) {
       var today = App.sameDay(d, now);
       return '<div class="day-head' + (today ? ' is-today' : '') + '"><span class="num">' + d.getDate() + '</span><b>' + App.fmt.rel(d) + '</b><small>' + App.fmt.monthShort(d) + '</small></div>';
@@ -139,11 +156,11 @@
           (e.start < s0 ? App.icon('left', 16) : '') + App.esc(e.title) + (e.end > s3 ? App.icon('right', 16) : '') + '</button>';
       }).join('') + '</div></div>';
     }
-    var grid = '<div class="grid-scroll"><div class="grid" style="height:' + (END - START) * PX + 'px">' +
+    var grid = '<div class="grid-scroll"><div class="grid" style="height:' + (V.endHour - V.startHour) * PX + 'px">' +
       '<div class="hours">' + hoursCol() + '</div>' +
       '<div class="lanes lanes--3">' + days.map(function (d) {
         var save = V.date; V.date = d;
-        var html = '<div class="lane' + (App.sameDay(d, now) ? ' is-today' : '') + '">' + placeBlocks(App.timedOn(d)) + '</div>';
+        var html = '<div class="lane' + (App.sameDay(d, now) ? ' is-today' : '') + '">' + placeBlocks(getDay(d).timed) + '</div>';
         V.date = save;
         return html;
       }).join('') + '</div>' +
@@ -157,7 +174,7 @@
     var now = App.now();
     return '<div class="week">' + [0, 1, 2, 3, 4, 5, 6].map(function (i) {
       var d = App.addDays(V.date, i), today = App.sameDay(d, now);
-      var ad = App.allDayOn(d), list = App.timedOn(d), max = 7 - ad.length, more = list.length - max;
+      var dayList = getDay(d), ad = dayList.allDay, list = dayList.timed, max = 7 - ad.length, more = list.length - max;
       return '<div class="wk-col' + (today ? ' is-today' : '') + '" data-day="' + (+d) + '">' +
         '<div class="wk-head"><b>' + App.fmt.dayShort(d) + '</b><span class="num">' + d.getDate() + '</span></div>' +
         ad.map(function (e) { return '<button class="wk-ad" data-ev="' + e.id + '" style="' + eventStyle(e) + '">' + App.esc(e.title) + '</button>'; }).join('') +
@@ -179,7 +196,8 @@
     var cells = '';
     for (var i = 0; i < 42; i++) {
       var d = App.addDays(start, i);
-      var evs = App.allDayOn(d).concat(App.timedOn(d));
+      var dayList = getDay(d);
+      var evs = dayList.allDay.concat(dayList.timed);
       var dots = evs.slice(0, 5).map(function (e) { return '<i style="' + eventStyle(e) + '"></i>'; }).join('');
       cells += '<button class="mo-cell' + (d.getMonth() !== first.getMonth() ? ' is-out' : '') + (App.sameDay(d, now) ? ' is-today' : '') + '" data-day="' + (+d) + '">' +
         '<span class="num">' + d.getDate() + '</span><span class="mo-dots">' + dots + (evs.length > 5 ? '<em>+' + (evs.length - 5) + '</em>' : '') + '</span></button>';
@@ -248,6 +266,14 @@
   }
 
   function render() {
+    V.all = App.events();
+    V.dayCache = {};
+    var days = [];
+    if (V.mode === 'day') days = [V.date];
+    else if (V.mode === '3day') days = [0, 1, 2].map(function (i) { return App.addDays(V.date, i); });
+    var bounds = calendarBounds(V.all, days, App.dayStart, App.addDays, { start: DEFAULT_START, end: DEFAULT_END });
+    V.startHour = bounds.startHour;
+    V.endHour = bounds.endHour;
     var body = { day: dayView, upcoming: upcomingView, '3day': threeDay, week: weekView, month: monthView }[V.mode]();
     V.el.innerHTML = '<div class="cal cal--' + V.mode + '">' + header() + '<div class="cal-body">' + body + '</div></div>';
     var sc = V.el.querySelector('.grid-scroll');
@@ -257,7 +283,7 @@
       if (top == null) {
         if (App.sameDay(V.date, now)) top = Math.max(0, y(now) - 170);
         else {
-          var first = App.timedOn(V.date)[0];
+          var first = getDay(V.date).timed[0];
           if (first) top = Math.max(0, y(first.start) - 120);
           else {
             var morning = new Date(V.date); morning.setHours(8, 0, 0, 0);
