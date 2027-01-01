@@ -12,9 +12,10 @@ function ev(id, start, end, extra) {
 var DAY = new Date(2027, 0, 6);
 var DEFAULTS = { start: 6, end: 23 };
 
-test('calendarBounds keeps the default grid when there are no timed events', function () {
+test('calendarBounds keeps the default grid for events inside 6 AM to 11 PM', function () {
   var allDay = ev('a', dayStart(DAY), addDays(dayStart(DAY), 1), { allDay: true });
   assert.deepEqual(calendarBounds([allDay, ev('inside', at(DAY, 9), at(DAY, 10))], [DAY], dayStart, addDays, DEFAULTS), { startHour: 6, endHour: 23 });
+  assert.deepEqual(calendarBounds([], [DAY], dayStart, addDays, DEFAULTS), { startHour: 6, endHour: 23 });
 });
 
 test('calendarBounds expands earlier and later events and clips at midnight', function () {
@@ -38,6 +39,9 @@ test('dayEvents splits all-day and timed events and keeps overlap order', functi
   assert.deepEqual(list.timed.map(function (x) { return x.id; }), ['long', 'short']);
   var next = dayEvents([longEv], addDays(DAY, 1), dayStart, addDays);
   assert.equal(next.timed.length, 0);
+  var overnight = ev('overnight', at(DAY, 22), at(addDays(DAY, 1), 2));
+  assert.deepEqual(dayEvents([overnight], DAY, dayStart, addDays).timed.map(function (x) { return x.id; }), ['overnight']);
+  assert.deepEqual(dayEvents([overnight], addDays(DAY, 1), dayStart, addDays).timed.map(function (x) { return x.id; }), ['overnight']);
 });
 
 test('eventLastDay converts exclusive all-day end to the inclusive day', function () {
@@ -66,5 +70,8 @@ test('rollDay rolls today-anchored views and leaves browsing dates alone', funct
   assert.equal(month.date.getDate(), 1);
   var otherMonth = rollDay(new Date(2027, 2, 1), 'month', yesterday, today);
   assert.equal(otherMonth.changed, false);
+  assert.equal(rollDay(yesterday, '3day', yesterday, today).changed, true);
+  assert.equal(rollDay(yesterday, 'week', yesterday, today).changed, true);
+  assert.equal(rollDay(new Date(2027, 0, 4), 'week', yesterday, today).changed, false);
   assert.equal(rollDay(yesterday, 'upcoming', yesterday, today).changed, true);
 });

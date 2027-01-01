@@ -41,17 +41,27 @@ import { calendarBounds, dayEvents, eventLastDay, rollDay } from '../calendar-sh
     return r.mode !== V.mode || r.date !== +V.date || r.events !== D.events ||
       r.calMode !== App.calMode || r.family !== D.family || r.people !== peopleKey();
   }
+  function viewHasDay(day) {
+    if (V.mode === 'day') return App.sameDay(V.date, day);
+    if (V.mode === '3day') return [0, 1, 2].some(function (i) { return App.sameDay(App.addDays(V.date, i), day); });
+    if (V.mode === 'week') return [0, 1, 2, 3, 4, 5, 6].some(function (i) { return App.sameDay(App.addDays(V.date, i), day); });
+    if (V.mode === 'month') return V.date.getFullYear() === day.getFullYear() && V.date.getMonth() === day.getMonth();
+    return false;
+  }
   function syncDay() {
     var today = App.dayStart(App.now());
     var key = +today;
     if (V.todayKey == null) { V.todayKey = key; return false; }
     if (key === V.todayKey) return false;
-    var rolled = rollDay(V.date, V.mode, new Date(V.todayKey), today);
+    var previous = new Date(V.todayKey);
+    var rolled = rollDay(V.date, V.mode, previous, today);
     V.todayKey = key;
-    if (!rolled.changed) return false;
-    V.date = rolled.date;
-    V.scroll = null;
-    return true;
+    if (rolled.changed) {
+      V.date = rolled.date;
+      V.scroll = null;
+      return true;
+    }
+    return viewHasDay(previous) || viewHasDay(today);
   }
 
   // Overlap layout → [{e, col, cols}] (cols capped at 2, extra returned as overflow groups)
@@ -96,14 +106,15 @@ import { calendarBounds, dayEvents, eventLastDay, rollDay } from '../calendar-sh
       '</button>';
   }
 
-  function placeBlocks(list, colorFn, laneId) {
+  function placeBlocks(list, colorFn, laneId, day) {
     return layout(list).map(function (it) {
       var w = 100 / it.cols, left = it.col * w;
       if (it.more) {
-        var t = y(it.start), h = Math.max(30, y(it.end) - t - 3);
+        var mb = clampTop(it, day);
+        var t = mb.top, h = Math.max(30, mb.h);
         return '<button class="ev ev--more" data-more="' + it.more.map(function (e) { return e.id; }).join(',') + '" style="top:' + t + 'px;height:' + h + 'px;left:calc(' + left + '% + 2px);width:calc(' + w + '% - 4px)">+' + it.more.length + '<small>more</small></button>';
       }
-      var b = clampTop(it.e, V.date);
+      var b = clampTop(it.e, day);
       return evBlock(it.e, 'top:' + b.top + 'px;height:' + b.h + 'px;left:calc(' + left + '% + 2px);width:calc(' + w + '% - 4px)', { lane: laneId, color: colorFn ? colorFn(it.e) : null, half: it.cols > 1 });
     }).join('');
   }
@@ -147,7 +158,7 @@ import { calendarBounds, dayEvents, eventLastDay, rollDay } from '../calendar-sh
       '<div class="hours">' + hoursCol() + '</div>' +
       '<div class="lanes' + (D.people.length > 4 ? ' lanes--many' : '') + '" style="grid-template-columns:repeat(' + (D.people.length || 1) + ',1fr)">' + D.people.map(function (p) {
         var laneList = list.timed.filter(function (e) { return !App.isFamily(e) && e.people.indexOf(p.id) > -1; });
-        return '<div class="lane" style="' + App.pstyle(p) + '">' + placeBlocks(laneList, null, p.id) + '</div>';
+        return '<div class="lane" style="' + App.pstyle(p) + '">' + placeBlocks(laneList, null, p.id, day) + '</div>';
       }).join('') +
       '<div class="lane-fam">' + fam.map(function (e) {
         var b = clampTop(e, day);
@@ -181,10 +192,7 @@ import { calendarBounds, dayEvents, eventLastDay, rollDay } from '../calendar-sh
     var grid = '<div class="grid-scroll"><div class="grid" style="height:' + (V.endHour - V.startHour) * PX + 'px">' +
       '<div class="hours">' + hoursCol() + '</div>' +
       '<div class="lanes lanes--3">' + days.map(function (d) {
-        var save = V.date; V.date = d;
-        var html = '<div class="lane' + (App.sameDay(d, now) ? ' is-today' : '') + '">' + placeBlocks(getDay(d).timed) + '</div>';
-        V.date = save;
-        return html;
+        return '<div class="lane' + (App.sameDay(d, now) ? ' is-today' : '') + '">' + placeBlocks(getDay(d).timed, null, null, d) + '</div>';
       }).join('') + '</div>' +
       nowLine(days).replace('now-line', 'now-line now-line--' + days.findIndex(function (d) { return App.sameDay(d, now); })) +
       '</div></div>';

@@ -333,6 +333,7 @@ async function startHarness({ fallbackMs = null, clock = false } = {}) {
     ['calendar.family', [initialFamilyEvent]],
     ['calendar.meal_planner', []],
   ]);
+  const states = STATES.map((entry) => ({ ...entry, attributes: { ...(entry.attributes || {}) } }));
   const mock = {
     calendarRequests: [],
     calendarEvents,
@@ -341,11 +342,11 @@ async function startHarness({ fallbackMs = null, clock = false } = {}) {
     stateSubs: new Map(),
     refuseWs: false,
     emitState(entityId, state, attributes) {
-      const index = STATES.findIndex((entry) => entry.entity_id === entityId);
-      const previous = index >= 0 ? STATES[index] : null;
+      const index = states.findIndex((entry) => entry.entity_id === entityId);
+      const previous = index >= 0 ? states[index] : null;
       const next = { entity_id: entityId, state, attributes: attributes || (previous ? previous.attributes : {}) };
-      if (index >= 0) STATES[index] = next;
-      else STATES.push(next);
+      if (index >= 0) states[index] = next;
+      else states.push(next);
       for (const [id, conn] of mock.stateSubs) {
         if (!conn.open) continue;
         sendJson(conn, {
@@ -398,7 +399,7 @@ async function startHarness({ fallbackMs = null, clock = false } = {}) {
       for await (const chunk of req) chunks.push(chunk);
       return Buffer.concat(chunks).toString('utf8');
     };
-    if (method === 'GET' && url.pathname === '/api/states') return send(200, STATES);
+    if (method === 'GET' && url.pathname === '/api/states') return send(200, states);
     if (method === 'GET' && url.pathname === '/api/config') {
       return send(200, { time_zone: 'America/New_York', version: '2026.1' });
     }
