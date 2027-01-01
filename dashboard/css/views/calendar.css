@@ -16,7 +16,7 @@
 .cal-head--upcoming .cal-title { margin-right: auto; }
 .cal-body { flex: 1; min-height: 0; position: relative; }
 
-/* ---- time grid (Today + 3 day) */
+/* ---- time grid (Day + 3 day) */
 .cal-day { height: 100%; display: flex; flex-direction: column; position: relative; }
 .lanes-head { display: grid; grid-template-columns: 64px repeat(4, 1fr); flex: none; }
 .cal-3 .lanes-head { grid-template-columns: 64px repeat(3, 1fr); }
@@ -124,7 +124,7 @@
 .cal-up-ev { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 5px 2px; text-align: left; border-top: 1px solid var(--line); }
 .cal-up-ev:first-child { border-top: 0; }
 .cal-up-ev:active { transform: scale(.985); }
-.cal-up-time { width: 84px; flex: none; font-size: 15px; font-weight: 800; font-stretch: 70%; font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
+.cal-up-time { width: 140px; flex: none; font-size: 14px; font-weight: 800; font-stretch: 70%; font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
 .cal-up-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .cal-up-main b { font-size: 17px; font-weight: 700; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cal-up-main small { font-size: 12px; font-weight: 700; color: var(--mute); letter-spacing: .03em; text-transform: uppercase; }
@@ -166,7 +166,7 @@
 .mo-cell.is-today { background: var(--ink); color: var(--paper); }
 .mo-dots { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
 .mo-dots i { width: 12px; height: 12px; border-radius: 50%; background: var(--c); }
-.mo-cell.is-today .mo-dots i[style*="--c:#111111"] { background: var(--paper); }
+.mo-cell.is-today .mo-dots i { box-shadow: 0 0 0 2px var(--paper); }
 .mo-dots em { font-style: normal; font-size: 13px; font-weight: 800; }
 
 /* ---- event sheet */
@@ -184,7 +184,7 @@
 .evs-leave { color: var(--ink); }
 .evs-leave b { font-weight: 800; }
 .evs-people { flex-direction: row !important; flex-wrap: wrap; gap: 8px; padding: 10px 0; }
-.evs-notes { font-size: 28px; line-height: 1.2; padding-top: 22px; font-style: italic; }
+.evs-notes { font-size: 28px; line-height: 1.2; padding-top: 22px; font-style: italic; white-space: pre-line; }
 
 /* ---- add sheet + shared "who" pickers */
 .big-input {

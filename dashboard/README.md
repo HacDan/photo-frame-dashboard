@@ -125,7 +125,7 @@ The Today photo tile opens the Photos tab on the same photo that is on the tile,
 
 ### Calendar
 
-The Calendar tab defaults to Today. Upcoming shows the next seven days, grouped by day, with finished events hidden and all-day events first. Each event in Upcoming shows its calendar name, and the event sheet lists the source calendar. Set `name` and `color` on each entry in `calendars` in `.data/family.json`; the defaults match the Home 2.0 dashboard (Family, David, Rachael, Home, Bills, Birthdays, B School, C School, E School, Meals and Recurring). Adding events still works in demo mode only.
+The Calendar tab defaults to Day, which shows one labelled lane per person. The time grid runs 6 AM to 11 PM and expands to show events earlier or later that day, up to midnight. Upcoming shows the next seven days, grouped by day, with finished events hidden and all-day events first. Each event in Upcoming shows its time range and calendar name, and the event sheet shows dates, source calendar, location and notes. The other views are 3 Day, Week and Month. Set `name` and `color` on each entry in `calendars` in `.data/family.json`; the defaults match the Home 2.0 dashboard (Family, David, Rachael, Home, Bills, Birthdays, B School, C School, E School, Meals and Recurring). Adding events still works in demo mode only.
 
 ### Play Dance Mode
 

@@ -1,5 +1,5 @@
 // Calendar: Day-by-person lanes (default), 3-day, rolling week, month.
-import { calendarBounds, dayEvents, rollDay } from '../calendar-shared.js';
+import { calendarBounds, dayEvents, eventLastDay, rollDay } from '../calendar-shared.js';
 (function () {
   'use strict';
   var D = window.DATA;
@@ -7,7 +7,7 @@ import { calendarBounds, dayEvents, rollDay } from '../calendar-shared.js';
   var V = { mode: 'day', date: null, el: null, scroll: null, swipe: null,
     startHour: DEFAULT_START, endHour: DEFAULT_END, all: [], dayCache: {},
     todayKey: null, dirty: false, rendered: null };
-  var MODES = [['day', 'Today'], ['upcoming', 'Upcoming'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month']];
+  var MODES = [['day', 'Day'], ['upcoming', 'Upcoming'], ['3day', '3 Day'], ['week', 'Week'], ['month', 'Month']];
 
   function colorStyle(hex) {
     var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || '');
@@ -235,7 +235,7 @@ import { calendarBounds, dayEvents, rollDay } from '../calendar-shared.js';
   function eventStyle(e) { return colorStyle(eventColor(e)); }
   function upcomingRow(e) {
     return '<button class="cal-up-ev" data-ev="' + App.esc(e.id) + '" style="--c:' + App.esc(eventColor(e)) + '">' +
-      '<span class="cal-up-time">' + (e.allDay ? 'All day' : App.fmt.time(e.start)) + '</span>' +
+      '<span class="cal-up-time">' + (e.allDay ? 'All day' : App.fmt.range(e.start, e.end)) + '</span>' +
       '<span class="cal-up-main"><b>' + App.esc(e.title) + '</b>' +
       (e.calendarName ? '<small>' + App.esc(e.calendarName) + '</small>' : '') + '</span>' +
       '<span class="cal-up-dot"></span></button>';
@@ -352,18 +352,30 @@ import { calendarBounds, dayEvents, rollDay } from '../calendar-shared.js';
   }
 
   // ------------------------------------------------------------ sheets
+  function eventDateLabel(e) {
+    var last = eventLastDay(e);
+    if (App.sameDay(e.start, last)) return App.fmt.rel(e.start) + ' · ' + App.fmt.month(e.start) + ' ' + e.start.getDate();
+    var a = App.fmt.monthShort(e.start) + ' ' + e.start.getDate();
+    var b = App.fmt.monthShort(last) + ' ' + last.getDate();
+    if (e.start.getFullYear() !== last.getFullYear()) {
+      a += ', ' + e.start.getFullYear();
+      b += ', ' + last.getFullYear();
+    }
+    return a + ' – ' + b;
+  }
+
   App.eventSheet = function (e) {
     if (!e) return;
     var p = eventColor(e), fam = App.isFamily(e);
     App.sheet(
       '<div class="evs" style="' + colorStyle(p) + '">' +
-      '<div class="evs-band"><div class="label label--on">' + App.fmt.rel(e.start) + ' · ' + App.fmt.month(e.start) + ' ' + e.start.getDate() + '</div>' +
+      '<div class="evs-band"><div class="label label--on">' + eventDateLabel(e) + '</div>' +
       '<h2 class="serif">' + App.esc(e.title) + '</h2>' +
       '<div class="evs-time num">' + (e.allDay ? 'All day' : App.fmt.range(e.start, e.end)) + '</div></div>' +
       '<div class="evs-body">' +
       (e.calendarName ? '<div class="evs-row"><span class="evs-cal-dot" style="--c:' + App.esc(eventColor(e)) + '"></span><div><b>' + App.esc(e.calendarName) + '</b><span>Calendar</span></div></div>' : '') +
       (e.travel ? '<div class="evs-row evs-leave">' + App.icon('car', 28) + '<div><b>Leave by ' + App.fmt.time(App.leaveBy(e)) + '</b><span>' + e.travel + ' min drive in current traffic</span></div></div>' : '') +
-      (e.loc ? '<div class="evs-row">' + App.icon('pin', 28) + '<div><b>' + App.esc(e.loc) + '</b><span>Tap to send directions to phone</span></div></div>' : '') +
+      (e.loc ? '<div class="evs-row">' + App.icon('pin', 28) + '<div><b>' + App.esc(e.loc) + '</b><span>Location</span></div></div>' : '') +
       '<div class="evs-row">' + App.icon('person', 28) + '<div class="evs-people">' + (fam ? D.people : e.people.map(App.person)).map(function (x) {
         return '<span class="chip" style="' + App.pstyle(x) + '">' + App.avatar(x, 32) + App.esc(x.name) + '</span>';
       }).join('') + '</div></div>' +
