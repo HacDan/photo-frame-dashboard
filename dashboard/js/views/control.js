@@ -1119,11 +1119,15 @@
     if (D.controlLive) liveBits.push('home controls');
     if (D.camerasLive) liveBits.push('front door');
     if (D.mediaLive) liveBits.push('media');
-    note.textContent = !liveBits.length
+    var text = !liveBits.length
       ? 'Demo controls · not connected to Home Assistant yet'
       : stale
         ? 'Live data is stale · reconnecting'
-        : 'Live: ' + liveBits.join(', ');
+        : liveBits.length === 3
+          ? ''
+          : 'Live: ' + liveBits.join(', ');
+    note.textContent = text;
+    note.hidden = !text;
   }
   App.on('data', updateNote);
 
