@@ -842,3 +842,19 @@ test('frame reuses event objects when a snapshot changes without calendar change
   await waitUntil(() => frame.data.live.revision > before && frame.data.people[0].home === false, 5000, 'frame snapshot after state change');
   assert.strictEqual(frame.data.events, events, 'unchanged events are reused');
 });
+
+test('identical calendar push update adds no snapshot revision or broadcast', async (t) => {
+  const h = await startHarness({});
+  t.after(() => h.stop());
+  await waitForPushReady(h);
+  const sse = await openSse(h.url);
+  t.after(() => sse.close());
+  await sse.waitFor((event) => event.event === 'ready', 2000, 'stream ready');
+  const before = await getJson(h.url + '/api/snapshot');
+  const seen = sse.events.filter((event) => event.event === 'snapshot').length;
+  h.mock.updateCalendar('calendar.family', [h.initialFamilyEvent]);
+  await delay(500);
+  const after = await getJson(h.url + '/api/snapshot');
+  assert.equal(after.revision, before.revision, 'snapshot revision is unchanged');
+  assert.equal(sse.events.filter((event) => event.event === 'snapshot').length, seen, 'no snapshot event is sent');
+});
