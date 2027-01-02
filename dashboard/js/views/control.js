@@ -11,6 +11,10 @@
   };
 
   function dev(id) { return D.devices.filter(function (d) { return d.id === id; })[0]; }
+  function roomName(id) {
+    for (var i = 0; i < (D.rooms || []).length; i++) if (D.rooms[i].id === id) return D.rooms[i].name;
+    return '';
+  }
 
   // Camera images and artwork use App.keyed, because an image tag cannot send the key header.
   function camById(id) { return (D.cameras || []).filter(function (c) { return c.id === id; })[0]; }
@@ -598,12 +602,17 @@
   // ------------------------------------------------------------ tiles
   function tile(d) {
     var pend = V.pending[d.id] ? '<i class="pend"></i>' : '';
+    var room = roomName(d.room);
+    var top = function (icon, size) {
+      return '<span class="tile-top"><span class="tile-icon">' + App.icon(icon, size) + '</span>' +
+        (room ? '<span class="tile-room">' + App.esc(room) + '</span>' : '') + '</span>';
+    };
     if (d.type === 'light') {
       var lightState = d.available === false ? 'Unavailable' : d.on ? (d.dimmable === false ? 'On' : d.level + '%') : 'Off';
       var fill = d.on ? (d.dimmable === false ? 100 : d.level) : 0;
       return '<div class="tile tile--light' + (d.on ? ' is-on' : '') + (d.available === false ? ' is-unavailable' : '') + '" data-dev="' + d.id + '" style="--lvl:' + fill + '%">' +
         '<span class="tile-fill"></span>' + pend +
-        '<span class="tile-icon">' + App.icon('bulb', 28) + '</span>' +
+        top('bulb', 28) +
         '<span class="tile-name">' + App.esc(d.name) + '</span>' +
         '<span class="tile-state num">' + lightState + '</span></div>';
     }
@@ -612,14 +621,14 @@
       var fanFill = d.on ? (d.dimmable === false ? 100 : d.level) : 0;
       return '<div class="tile tile--fan' + (d.on ? ' is-on' : '') + (d.available === false ? ' is-unavailable' : '') + '" data-dev="' + d.id + '" style="--lvl:' + fanFill + '%">' +
         '<span class="tile-fill"></span>' + pend +
-        '<span class="tile-icon">' + App.icon('fan', 28) + '</span>' +
+        top('fan', 28) +
         '<span class="tile-name">' + App.esc(d.name) + '</span>' +
         '<span class="tile-state num">' + fanState + '</span></div>';
     }
     if (d.type === 'blind') {
       return '<div class="tile tile--blind' + (d.pos > 0 ? ' is-on' : '') + '" data-dev="' + d.id + '" style="--lvl:' + d.pos + '%">' +
         '<span class="tile-fill"></span>' + pend +
-        '<span class="tile-icon">' + App.icon('blinds', 28) + '</span>' +
+        top('blinds', 28) +
         '<span class="tile-name">' + App.esc(d.name) + '</span>' +
         '<span class="tile-state num">' + (d.pos === 0 ? 'Closed' : d.pos === 100 ? 'Open' : d.pos + '% open') + '</span></div>';
     }
@@ -627,7 +636,7 @@
       var unavailable = d.available === false;
       var lockState = unavailable ? 'Unavailable' : d.locked ? 'Locked<small>Hold to unlock</small>' : 'Unlocked<small>Tap to lock</small>';
       return '<div class="tile tile--lock' + (!d.locked && !unavailable ? ' is-warn' : '') + (unavailable ? ' is-unavailable' : '') + '" data-dev="' + d.id + '">' + pend +
-        '<span class="tile-icon">' + App.icon(d.locked ? 'lock' : 'unlock', 28) + '</span>' +
+        top(d.locked ? 'lock' : 'unlock', 28) +
         '<span class="tile-name">' + App.esc(d.name) + '</span>' +
         '<span class="tile-state">' + lockState + '</span>' +
         '<svg class="hold-ring" viewBox="0 0 40 40"><circle cx="20" cy="20" r="17"/></svg></div>';
@@ -635,7 +644,7 @@
     if (d.type === 'garage') {
       var label = { closed: 'Closed', open: 'Open', opening: 'Opening…', closing: 'Closing…' }[d.state];
       return '<div class="tile tile--garage' + (d.state !== 'closed' ? ' is-warn' : '') + (/ing$/.test(d.state) ? ' is-moving' : '') + '" data-dev="' + d.id + '">' + pend +
-        '<span class="tile-icon">' + App.icon('garage', 28) + '</span>' +
+        top('garage', 28) +
         '<span class="tile-name">' + App.esc(d.name) + '</span>' +
         '<span class="tile-state">' + label + '</span></div>';
     }
@@ -672,16 +681,11 @@
     }).join('');
   }
 
-  function roomCount(room) {
-    var on = D.devices.filter(function (d) { return d.room === room && (d.type === 'light' || d.type === 'fan') && d.on; }).length;
-    return on ? on + ' on' : 'All off';
-  }
   function rooms() {
-    return D.rooms.map(function (r) {
-      var list = D.devices.filter(function (d) { return d.room === r.id; });
-      return '<section class="room"><div class="room-h"><h3 class="serif">' + App.esc(r.name) + '</h3><span class="label" data-room-count="' + r.id + '">' + roomCount(r.id) + '</span></div>' +
-        '<div class="tiles">' + list.map(tile).join('') + '</div></section>';
+    var html = D.rooms.map(function (r) {
+      return D.devices.filter(function (d) { return d.room === r.id; }).map(tile).join('');
     }).join('');
+    return '<div class="tiles tiles--rooms">' + html + '</div>';
   }
 
   function cams() {
@@ -785,8 +789,6 @@
       old.parentNode.replaceChild(nt, old);
       bindTile(nt);
     });
-    var c = V.el && V.el.querySelector('[data-room-count="' + d.room + '"]');
-    if (c) c.textContent = roomCount(d.room);
   }
   function paintPart(sel, html) { var el = V.el && V.el.querySelector(sel); if (el) el.innerHTML = html; }
   function syncHomeStatus() {
